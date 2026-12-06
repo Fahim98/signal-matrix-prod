@@ -4,6 +4,62 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SIGNAL MATRIX — Daily Laser Logic Brainteaser</title>
+    <meta
+      name="description"
+      content="Guide the laser beam with mirrors and splitters to hit every goal and collect bonus stars. Play a new canonical Daily Matrix puzzle every UTC day, challenge 9×9 Mega Circuits, or build and share custom boards."
+    />
+    <meta name="theme-color" content="#09090b" />
+    <link rel="canonical" href="https://signalmatrix.vercel.app/" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="manifest" href="/site.webmanifest" />
+
+    <!-- Open Graph / Social Link Preview -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="SIGNAL MATRIX" />
+    <meta property="og:title" content="SIGNAL MATRIX — Daily Laser Logic Brainteaser" />
+    <meta
+      property="og:description"
+      content="Bounce lasers through optical mirrors and prism splitters to light every target. Compete on today’s global Daily Matrix or share custom circuits with friends."
+    />
+    <meta property="og:url" content="https://signalmatrix.vercel.app/" />
+    <meta property="og:image" content="https://signalmatrix.vercel.app/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="SIGNAL MATRIX 6×6 laser logic puzzle grid with glowing cyan and emerald beams"
+    />
+
+    <!-- Twitter / X Preview -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="SIGNAL MATRIX — Daily Laser Logic Brainteaser" />
+    <meta
+      name="twitter:description"
+      content="Daily optical logic puzzle: place mirrors and splitters, avoid overload traps, and beat par."
+    />
+    <meta name="twitter:image" content="https://signalmatrix.vercel.app/og-image.png" />
+
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "VideoGame",
+        "name": "SIGNAL MATRIX",
+        "alternateName": "Signal Matrix Laser Logic Puzzle",
+        "description": "A daily laser-routing optical logic brainteaser where players place mirrors and prism splitters to energize target receptors while avoiding overload mines.",
+        "url": "https://signalmatrix.vercel.app/",
+        "genre": ["Puzzle", "Logic"],
+        "gamePlatform": "Web Browser",
+        "applicationCategory": "Game",
+        "operatingSystem": "Any",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    </script>
+
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -13,6 +69,17 @@
   </head>
   <body>
     <div id="root"></div>
+    <noscript>
+      <main style="max-width:640px;margin:40px auto;padding:0 16px;font-family:sans-serif;line-height:1.6;">
+        <h1>SIGNAL MATRIX — Daily Laser Logic Brainteaser</h1>
+        <p>
+          Guide the blue laser beam across the grid using diagonal mirrors (<code>/</code> and <code>\</code>)
+          and prism splitters (<code>❖</code>) to energize every green goal and pass through optional bonus stars
+          without hitting overload traps.
+        </p>
+        <p>Enable JavaScript to play today’s Daily Matrix, Practice modes, 9×9 Mega Circuits, or create custom levels.</p>
+      </main>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

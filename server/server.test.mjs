@@ -24,6 +24,7 @@ describe('backend SQLite API & canonical Daily mode', () => {
   async function setupApp({
     initialNowMs = Date.parse('2026-12-01T12:00:00Z'),
     libsqlClient = null,
+    adminToken = '',
   } = {}) {
     let nowMs = initialNowMs;
     const db = libsqlClient
@@ -33,10 +34,11 @@ describe('backend SQLite API & canonical Daily mode', () => {
       db,
       distDir: '__nonexistent__',
       now: () => nowMs,
+      adminToken,
     });
     cleanups.push(() => db.close());
 
-    async function call(method, urlPath, { body, playerId } = {}) {
+    async function call(method, urlPath, { body, playerId, headers: extraHeaders } = {}) {
       const payload = body !== undefined ? JSON.stringify(body) : '';
       const req = Readable.from(payload ? [Buffer.from(payload)] : []);
       req.method = method;
@@ -44,6 +46,7 @@ describe('backend SQLite API & canonical Daily mode', () => {
       req.headers = {
         host: 'localhost',
         ...(playerId ? { 'x-player-id': playerId } : {}),
+        ...(extraHeaders || {}),
       };
 
       return await new Promise((resolve) => {
@@ -773,5 +776,82 @@ describe('backend SQLite API & canonical Daily mode', () => {
       body: '{invalid json',
     });
     assert.equal(badJson.status, 400);
+  });
+
+  it('tracks API requests by nation without storing raw IPs and enforces Bearer auth on /api/admin/analytics', async () => {
+    const unconfigured = await setupApp();
+    const unconfiguredRes = await unconfigured.call('GET', '/api/admin/analytics');
+    assert.equal(unconfiguredRes.status, 503);
+
+    const secretToken = 'super-secret-admin-token-42';
+    const app = await setupApp({
+      initialNowMs: Date.parse('2026-12-05T10:00:00Z'),
+      adminToken: secretToken,
+    });
+
+    const missingAuth = await app.call('GET', '/api/admin/analytics');
+    assert.equal(missingAuth.status, 401);
+
+    const wrongAuth = await app.call('GET', '/api/admin/analytics', {
+      headers: { authorization: 'Bearer wrong-token' },
+    });
+    assert.equal(wrongAuth.status, 401);
+
+    // Health checks and admin calls themselves must not pollute traffic analytics.
+    const healthRes = await app.call('GET', '/api/health', {
+      headers: { 'x-vercel-ip-country': 'FR' },
+    });
+    assert.equal(healthRes.status, 200);
+
+    await app.call('GET', '/api/daily/2026-12-05?playerId=player-in-1', {
+      headers: { 'x-vercel-ip-country': 'IN' },
+    });
+    await app.call('POST', '/api/daily/2026-12-05/start', {
+      playerId: 'player-in-1',
+      body: {},
+      headers: { 'x-vercel-ip-country': 'in' },
+    });
+    await app.call('GET', '/api/daily/2026-12-05/community?playerId=player-us-1', {
+      headers: { 'cf-ipcountry': 'US' },
+    });
+    await app.call('GET', '/api/daily/2026-12-05?playerId=player-local');
+
+    // Move ahead 10 days so a second request lands in a newer date bucket.
+    app.setNowMs(Date.parse('2026-12-15T12:00:00Z'));
+    await app.call('GET', '/api/daily/2026-12-15?playerId=player-de-1', {
+      headers: { 'x-vercel-ip-country': 'DE' },
+    });
+
+    const badDays = await app.call('GET', '/api/admin/analytics?days=bogus', {
+      headers: { authorization: `Bearer ${secretToken}` },
+    });
+    assert.equal(badDays.status, 400);
+
+    const todayOnly = await app.call('GET', '/api/admin/analytics?days=1', {
+      headers: { authorization: `Bearer ${secretToken}` },
+    });
+    assert.equal(todayOnly.status, 200);
+    assert.equal(todayOnly.json.summary.totalRequests, 1);
+    assert.equal(todayOnly.json.summary.uniqueCountries, 1);
+    assert.equal(todayOnly.json.countries[0].country, 'DE');
+
+    const allRes = await app.call('GET', '/api/admin/analytics?days=all', {
+      headers: { authorization: `Bearer ${secretToken}` },
+    });
+    assert.equal(allRes.status, 200);
+    assert.equal(allRes.json.summary.totalRequests, 5);
+    assert.equal(allRes.json.summary.uniqueCountries, 4);
+    assert.equal(allRes.json.summary.uniquePlayers, 4);
+    assert.equal(allRes.json.countries[0].country, 'IN');
+    assert.equal(allRes.json.countries[0].requests, 2);
+    assert.equal(allRes.json.countries[0].pct, 40);
+    assert.equal(allRes.json.recentRequests.length, 5);
+
+    // Ensure raw player IDs are hashed rather than exposed verbatim in traffic logs.
+    for (const row of allRes.json.recentRequests) {
+      assert.equal(row.playerHash.includes('player-in-1'), false);
+      assert.equal(row.playerHash.includes('player-us-1'), false);
+      assert.notEqual(row.country, 'FR');
+    }
   });
 });

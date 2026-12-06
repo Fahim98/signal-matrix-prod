@@ -1,14 +1,17 @@
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ValidationError,
+  getAdminAnalytics,
   getCommunityComparison,
   getCustomLevel,
   getDailySession,
   getPlayerStats,
   openDatabase,
+  recordApiRequestLog,
   recordCustomLevelSolve,
   requestDailyHint,
   saveCustomLevel,
@@ -23,6 +26,9 @@ const MIME_TYPES = {
   '.js': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
@@ -128,6 +134,39 @@ function resolvePlayerId(req, url) {
   return raw.slice(0, 64) || 'anonymous';
 }
 
+function resolveRequestCountry(req) {
+  const raw = req.headers['x-vercel-ip-country'] || req.headers['cf-ipcountry'] || '';
+  const code = (Array.isArray(raw) ? raw[0] : String(raw)).trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(code) && code !== 'XX' && code !== 'T1') {
+    return code;
+  }
+  return 'LOCAL';
+}
+
+function classifyApiRoute(method, pathname) {
+  if (pathname === '/api/health' || pathname.startsWith('/api/admin')) {
+    return null;
+  }
+  const dailyMatch = pathname.match(/^\/api\/daily\/[^/]+(?:\/([^/]+))?$/);
+  if (dailyMatch) {
+    return `daily:${dailyMatch[1] || 'bootstrap'}`;
+  }
+  if (pathname === '/api/levels' && method === 'POST') return 'levels:create';
+  if (/^\/api\/levels\/[^/]+\/solve$/.test(pathname)) return 'levels:solve';
+  if (/^\/api\/levels\/[^/]+$/.test(pathname)) return 'levels:load';
+  if (pathname.startsWith('/api/')) return 'api:other';
+  return null;
+}
+
+function verifyBearerToken(authHeader, expectedToken) {
+  if (typeof authHeader !== 'string') return false;
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match) return false;
+  const providedDigest = crypto.createHash('sha256').update(match[1].trim()).digest();
+  const expectedDigest = crypto.createHash('sha256').update(expectedToken).digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
+
 /**
  * Pure request listener wired to the given SQLite database instance.
  * Exported separately so tests can exercise the full HTTP routing layer without opening TCP sockets.
@@ -136,24 +175,81 @@ export function createRequestListener({
   db,
   distDir = path.resolve(process.cwd(), 'dist'),
   now = () => Date.now(),
+  adminToken = process.env.ADMIN_TOKEN,
 }) {
   return async (req, res) => {
+    let pathname = '/';
+    let method = 'GET';
+    let nowMs = now();
+    let playerId = 'anonymous';
+    let responseStatus = 200;
+
+    const replyJson = (status, data, extraHeaders) => {
+      responseStatus = status;
+      if (extraHeaders) {
+        res.writeHead(status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          ...extraHeaders,
+        });
+        res.end(JSON.stringify(data));
+        return;
+      }
+      return sendJson(res, status, data);
+    };
+
     try {
       const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
       const rewrittenApiPath = url.searchParams.get('__path');
-      const pathname =
+      pathname =
         rewrittenApiPath !== null
           ? `/api/${rewrittenApiPath.replace(/^\/+/, '')}`
           : url.pathname;
-      const method = req.method || 'GET';
-      const nowMs = now();
+      method = req.method || 'GET';
+      nowMs = now();
+      playerId = resolvePlayerId(req, url);
 
       if (pathname === '/api/health' && method === 'GET') {
-        return sendJson(res, 200, {
+        return replyJson(200, {
           ok: true,
           canonicalDateKey: getCanonicalDateKey(new Date(nowMs)),
           serverNow: nowMs,
         });
+      }
+
+      // Authenticated admin analytics endpoint (requires ADMIN_TOKEN env var + Bearer header)
+      if (pathname === '/api/admin/analytics') {
+        if (method !== 'GET') {
+          return replyJson(405, { error: 'Method not allowed' });
+        }
+        const configuredToken = (adminToken ?? '').trim();
+        if (!configuredToken) {
+          return replyJson(503, {
+            error: 'Admin analytics disabled: set ADMIN_TOKEN in environment variables.',
+          });
+        }
+        if (!verifyBearerToken(req.headers.authorization, configuredToken)) {
+          return replyJson(
+            401,
+            { error: 'Unauthorized: valid admin token required.' },
+            { 'WWW-Authenticate': 'Bearer' }
+          );
+        }
+
+        const rawDays = url.searchParams.get('days');
+        let days = 7;
+        if (rawDays === 'all' || rawDays === '0') {
+          days = 0;
+        } else if (rawDays !== null) {
+          const parsed = Number(rawDays);
+          if (!Number.isInteger(parsed) || parsed < 1 || parsed > 90) {
+            return replyJson(400, { error: 'Invalid days parameter (expected 1–90 or all).' });
+          }
+          days = parsed;
+        }
+
+        const analytics = await getAdminAnalytics(db, { days, nowMs });
+        return replyJson(200, analytics);
       }
 
       // Daily routes: /api/daily/:dateKey[/start|/progress|/hint|/submit|/community]
@@ -169,9 +265,8 @@ export function createRequestListener({
             : 'read';
         const dateCheck = validateDailyDateKey(dateKey, nowMs, access);
         if (!dateCheck.ok) {
-          return sendJson(res, 400, { error: dateCheck.error });
+          return replyJson(400, { error: dateCheck.error });
         }
-        const playerId = resolvePlayerId(req, url);
 
         if (!action && method === 'GET') {
           const [session, stats, community] = await Promise.all([
@@ -179,7 +274,7 @@ export function createRequestListener({
             getPlayerStats(db, playerId, dateKey, nowMs),
             getCommunityComparison(db, dateKey, playerId, nowMs),
           ]);
-          return sendJson(res, 200, {
+          return replyJson(200, {
             session,
             stats,
             community,
@@ -190,13 +285,13 @@ export function createRequestListener({
 
         if (action === 'community' && method === 'GET') {
           const community = await getCommunityComparison(db, dateKey, playerId, nowMs);
-          return sendJson(res, 200, community);
+          return replyJson(200, community);
         }
 
         if (action === 'start' && method === 'POST') {
           await readJsonBody(req);
           const session = await startDailySession(db, playerId, dateKey, nowMs);
-          return sendJson(res, 200, {
+          return replyJson(200, {
             session,
             canonicalDateKey: dateCheck.todayKey,
             serverNow: nowMs,
@@ -206,46 +301,46 @@ export function createRequestListener({
         if (action === 'progress' && method === 'PUT') {
           const body = await readJsonBody(req);
           const session = await saveDailyProgress(db, playerId, dateKey, body, nowMs);
-          return sendJson(res, 200, { session });
+          return replyJson(200, { session });
         }
 
         if (action === 'hint' && method === 'POST') {
           const body = await readJsonBody(req);
           const result = await requestDailyHint(db, playerId, dateKey, body, nowMs);
-          return sendJson(res, 200, result);
+          return replyJson(200, result);
         }
 
         if (action === 'submit' && method === 'POST') {
           const body = await readJsonBody(req);
           const result = await submitDailyWin(db, playerId, dateKey, body, nowMs);
-          return sendJson(res, 200, result);
+          return replyJson(200, result);
         }
 
-        return sendJson(res, 405, { error: 'Method not allowed' });
+        return replyJson(405, { error: 'Method not allowed' });
       }
 
       // Custom level short-link routes: POST /api/levels, GET /api/levels/:shortId, POST /api/levels/:shortId/solve
       if (pathname === '/api/levels' && method === 'POST') {
         const body = await readJsonBody(req);
         if (!isValidCustomPuzzle(body)) {
-          return sendJson(res, 400, { error: 'Invalid custom puzzle payload' });
+          return replyJson(400, { error: 'Invalid custom puzzle payload' });
         }
         const saved = await saveCustomLevel(db, body);
-        return sendJson(res, 201, saved);
+        return replyJson(201, saved);
       }
 
       const levelSolveMatch = pathname.match(/^\/api\/levels\/([A-Za-z0-9_-]{4,16})\/solve$/);
       if (levelSolveMatch && method === 'POST') {
         const updated = await recordCustomLevelSolve(db, levelSolveMatch[1]);
-        if (!updated) return sendJson(res, 404, { error: 'Custom puzzle not found' });
-        return sendJson(res, 200, { ok: true });
+        if (!updated) return replyJson(404, { error: 'Custom puzzle not found' });
+        return replyJson(200, { ok: true });
       }
 
       const levelMatch = pathname.match(/^\/api\/levels\/([A-Za-z0-9_-]{4,16})$/);
       if (levelMatch && method === 'GET') {
         const level = await getCustomLevel(db, levelMatch[1]);
-        if (!level) return sendJson(res, 404, { error: 'Custom puzzle not found' });
-        return sendJson(res, 200, level);
+        if (!level) return replyJson(404, { error: 'Custom puzzle not found' });
+        return replyJson(200, level);
       }
 
       // Serve production static files from `dist/` when built (single-port production deployment)
@@ -267,11 +362,31 @@ export function createRequestListener({
         }
       }
 
-      return sendJson(res, 404, { error: 'Not found' });
+      return replyJson(404, { error: 'Not found' });
     } catch (err) {
       const status =
         err instanceof HttpError ? err.status : err instanceof ValidationError ? 400 : 500;
-      return sendJson(res, status, { error: err instanceof Error ? err.message : 'Server error' });
+      return replyJson(status, { error: err instanceof Error ? err.message : 'Server error' });
+    } finally {
+      const routeGroup = classifyApiRoute(method, pathname);
+      if (routeGroup) {
+        try {
+          await recordApiRequestLog(
+            db,
+            {
+              country: resolveRequestCountry(req),
+              method,
+              routeGroup,
+              path: pathname,
+              statusCode: responseStatus,
+              playerId,
+            },
+            nowMs
+          );
+        } catch {
+          // Never fail an API response if analytics logging encounters a transient error
+        }
+      }
     }
   };
 }

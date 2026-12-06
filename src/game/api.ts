@@ -224,3 +224,76 @@ export async function resolveSharedPuzzleInput(raw: string): Promise<Puzzle | nu
 
   return decodeCustomLevel(trimmed);
 }
+
+export interface AdminAnalyticsResponse {
+  summary: {
+    totalRequests: number;
+    uniqueCountries: number;
+    uniquePlayers: number;
+    dailySubmits: number;
+    customLevelsCreated: number;
+    rangeDays: number;
+    sinceDateKey: string | null;
+  };
+  countries: Array<{
+    country: string;
+    requests: number;
+    uniquePlayers: number;
+    submits: number;
+    pct: number;
+    lastSeenAt: string;
+  }>;
+  routes: Array<{
+    routeGroup: string;
+    requests: number;
+    errorCount: number;
+  }>;
+  dailyVolume: Array<{
+    dateKey: string;
+    requests: number;
+    uniquePlayers: number;
+  }>;
+  recentRequests: Array<{
+    id: number;
+    createdAt: string;
+    country: string;
+    method: string;
+    routeGroup: string;
+    path: string;
+    statusCode: number;
+    playerHash: string;
+  }>;
+  serverNow: number;
+}
+
+export type AdminAnalyticsFetchResult =
+  | { status: 'ok'; data: AdminAnalyticsResponse }
+  | { status: 'unauthorized' | 'unconfigured' | 'error'; error: string };
+
+export async function fetchAdminAnalytics(
+  adminToken: string,
+  days: number | 'all' = 7
+): Promise<AdminAnalyticsFetchResult> {
+  try {
+    const query = days === 'all' ? 'all' : String(days);
+    const res = await fetch(`/api/admin/analytics?days=${encodeURIComponent(query)}`, {
+      headers: {
+        Authorization: `Bearer ${adminToken.trim()}`,
+      },
+      cache: 'no-store',
+    });
+    const body = (await res.json().catch(() => ({}))) as AdminAnalyticsResponse & { error?: string };
+    if (res.status === 401) {
+      return { status: 'unauthorized', error: body.error || 'Invalid admin token.' };
+    }
+    if (res.status === 503) {
+      return { status: 'unconfigured', error: body.error || 'ADMIN_TOKEN not configured.' };
+    }
+    if (!res.ok) {
+      return { status: 'error', error: body.error || `Failed (${res.status}).` };
+    }
+    return { status: 'ok', data: body };
+  } catch {
+    return { status: 'error', error: 'Network error reaching admin endpoint.' };
+  }
+}

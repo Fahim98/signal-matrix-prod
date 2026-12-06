@@ -25,6 +25,7 @@ A minimalist daily optical logic puzzle game with a Node + SQLite backend, daily
 1. Create a free SQLite database on [Turso](https://turso.tech/) and copy its `TURSO_DATABASE_URL` (`https://...` or `libsql://...`) and `TURSO_AUTH_TOKEN`.
 2. Push this repo to GitHub and import it in [Vercel](https://vercel.com/new) (Hobby plan, `\$0`).
 3. Set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` in Vercel **Project Settings → Environment Variables**.
+   - *(Optional)* Set `ADMIN_TOKEN` to a strong random secret to unlock the `/admin` dashboard (`GET /api/admin/analytics`) for country-level traffic & endpoint analytics.
 4. Vercel uses `vercel.json` (`npm run build` + `dist/` static frontend + `api/index.ts` serverless router) and provisions Node `24.x` automatically.
 
 ## Quick Start

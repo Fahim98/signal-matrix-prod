@@ -13,7 +13,7 @@
       "destination": "/api/index?__path=$1"
     },
     {
-      "source": "/((?!api/).*)",
+      "source": "/((?!api/|assets/|robots\\.txt$|sitemap\\.xml$|og-image\\.png$|favicon\\.svg$|site\\.webmanifest$).*)",
       "destination": "/index.html"
     }
   ]

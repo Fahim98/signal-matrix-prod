@@ -165,6 +165,24 @@ async function initDatabaseSchema(db) {
       solves INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS api_request_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at TEXT NOT NULL,
+      date_key TEXT NOT NULL,
+      country TEXT NOT NULL,
+      method TEXT NOT NULL,
+      route_group TEXT NOT NULL,
+      path TEXT NOT NULL,
+      status_code INTEGER NOT NULL,
+      player_id_hash TEXT NOT NULL DEFAULT 'anonymous'
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_api_logs_date_country
+      ON api_request_logs (date_key, country);
+
+    CREATE INDEX IF NOT EXISTS idx_api_logs_created_at
+      ON api_request_logs (created_at DESC);
   `);
 
   // Safe schema migration for existing SQLite databases created prior to `last_hint_at`.
@@ -904,4 +922,155 @@ export async function recordCustomLevelSolve(db, shortId) {
     shortId
   );
   return result.changes > 0;
+}
+
+function hashPlayerId(playerId) {
+  if (!playerId || playerId === 'anonymous') return 'anonymous';
+  return crypto.createHash('sha256').update(String(playerId)).digest('hex').slice(0, 10);
+}
+
+/**
+ * Records a non-PII API request metric row containing country code, route group,
+ * HTTP status, and hashed player identifier (no raw IP addresses or tokens stored).
+ */
+export async function recordApiRequestLog(
+  db,
+  { country = 'LOCAL', method = 'GET', routeGroup, path: reqPath, statusCode, playerId = 'anonymous' },
+  nowMs = Date.now()
+) {
+  const dateKey = getCanonicalDateKey(new Date(nowMs));
+  const createdAt = new Date(nowMs).toISOString();
+  const cleanCountry = String(country || 'LOCAL').toUpperCase().slice(0, 12);
+  const cleanMethod = String(method || 'GET').toUpperCase().slice(0, 10);
+  const cleanGroup = String(routeGroup || 'other').slice(0, 40);
+  const cleanPath = String(reqPath || '/api').slice(0, 120);
+  const safeStatus = Math.max(100, Math.min(599, Math.floor(Number(statusCode) || 200)));
+  const playerHash = hashPlayerId(playerId);
+
+  await db.run(
+    `INSERT INTO api_request_logs
+      (created_at, date_key, country, method, route_group, path, status_code, player_id_hash)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    createdAt,
+    dateKey,
+    cleanCountry,
+    cleanMethod,
+    cleanGroup,
+    cleanPath,
+    safeStatus,
+    playerHash
+  );
+}
+
+/**
+ * Aggregates country, route, daily trend, and recent traffic metrics for the Admin dashboard.
+ */
+export async function getAdminAnalytics(db, { days = 7, nowMs = Date.now() } = {}) {
+  const parsedDays =
+    days === 0 || days === 'all' ? 0 : Math.max(1, Math.min(90, Math.floor(Number(days) || 7)));
+  const sinceDateKey =
+    parsedDays > 0 ? getCanonicalDateKey(new Date(nowMs - (parsedDays - 1) * 86_400_000)) : null;
+
+  const whereClause = sinceDateKey ? 'WHERE date_key >= ?' : '';
+  const whereArgs = sinceDateKey ? [sinceDateKey] : [];
+
+  const summaryRow = await db.get(
+    `SELECT
+       COUNT(*) AS total_requests,
+       COUNT(DISTINCT country) AS unique_countries,
+       COUNT(DISTINCT CASE WHEN player_id_hash != 'anonymous' THEN player_id_hash END) AS unique_players,
+       SUM(CASE WHEN route_group = 'daily:submit' AND status_code = 200 THEN 1 ELSE 0 END) AS daily_submits,
+       SUM(CASE WHEN route_group = 'levels:create' AND status_code = 201 THEN 1 ELSE 0 END) AS custom_levels_created
+     FROM api_request_logs ${whereClause}`,
+    ...whereArgs
+  );
+
+  const totalRequests = Number(summaryRow?.total_requests ?? 0);
+
+  const countryRows = await db.all(
+    `SELECT
+       country,
+       COUNT(*) AS requests,
+       COUNT(DISTINCT player_id_hash) AS unique_players,
+       SUM(CASE WHEN route_group = 'daily:submit' AND status_code = 200 THEN 1 ELSE 0 END) AS submits,
+       MAX(created_at) AS last_seen_at
+     FROM api_request_logs ${whereClause}
+     GROUP BY country
+     ORDER BY requests DESC, country ASC`,
+    ...whereArgs
+  );
+
+  const routeRows = await db.all(
+    `SELECT
+       route_group,
+       COUNT(*) AS requests,
+       SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS error_count
+     FROM api_request_logs ${whereClause}
+     GROUP BY route_group
+     ORDER BY requests DESC, route_group ASC`,
+    ...whereArgs
+  );
+
+  const dailyRows = await db.all(
+    `SELECT
+       date_key,
+       COUNT(*) AS requests,
+       COUNT(DISTINCT player_id_hash) AS unique_players
+     FROM api_request_logs ${whereClause}
+     GROUP BY date_key
+     ORDER BY date_key ASC`,
+    ...whereArgs
+  );
+
+  const recentRows = await db.all(
+    `SELECT id, created_at, country, method, route_group, path, status_code, player_id_hash
+     FROM api_request_logs ${whereClause}
+     ORDER BY id DESC
+     LIMIT 40`,
+    ...whereArgs
+  );
+
+  return {
+    summary: {
+      totalRequests,
+      uniqueCountries: Number(summaryRow?.unique_countries ?? 0),
+      uniquePlayers: Number(summaryRow?.unique_players ?? 0),
+      dailySubmits: Number(summaryRow?.daily_submits ?? 0),
+      customLevelsCreated: Number(summaryRow?.custom_levels_created ?? 0),
+      rangeDays: parsedDays,
+      sinceDateKey,
+    },
+    countries: countryRows.map((r) => {
+      const requests = Number(r.requests ?? 0);
+      return {
+        country: r.country,
+        requests,
+        uniquePlayers: Number(r.unique_players ?? 0),
+        submits: Number(r.submits ?? 0),
+        pct: totalRequests > 0 ? Math.round((requests / totalRequests) * 100) : 0,
+        lastSeenAt: r.last_seen_at,
+      };
+    }),
+    routes: routeRows.map((r) => ({
+      routeGroup: r.route_group,
+      requests: Number(r.requests ?? 0),
+      errorCount: Number(r.error_count ?? 0),
+    })),
+    dailyVolume: dailyRows.map((r) => ({
+      dateKey: r.date_key,
+      requests: Number(r.requests ?? 0),
+      uniquePlayers: Number(r.unique_players ?? 0),
+    })),
+    recentRequests: recentRows.map((r) => ({
+      id: Number(r.id),
+      createdAt: r.created_at,
+      country: r.country,
+      method: r.method,
+      routeGroup: r.route_group,
+      path: r.path,
+      statusCode: Number(r.status_code),
+      playerHash: r.player_id_hash,
+    })),
+    serverNow: nowMs,
+  };
 }

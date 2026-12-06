@@ -5,7 +5,11 @@ import { createRequestListener } from './index.mjs';
  * Wraps the HTTP request router for Vercel Serverless Functions while caching the
  * database connection/schema initialization across warm invocations.
  */
-export function createVercelHandler({ db: injectedDb = null, now = () => Date.now() } = {}) {
+export function createVercelHandler({
+  db: injectedDb = null,
+  now = () => Date.now(),
+  adminToken,
+} = {}) {
   let dbPromise = injectedDb ? Promise.resolve(injectedDb) : null;
 
   async function getDb() {
@@ -20,7 +24,7 @@ export function createVercelHandler({ db: injectedDb = null, now = () => Date.no
 
   return async function vercelHandler(req, res) {
     const db = await getDb();
-    const listener = createRequestListener({ db, distDir: null, now });
+    const listener = createRequestListener({ db, distDir: null, now, adminToken });
     await listener(req, res);
   };
 }

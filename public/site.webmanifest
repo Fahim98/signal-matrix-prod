@@ -1,0 +1,16 @@
+{
+  "name": "SIGNAL MATRIX",
+  "short_name": "Signal Matrix",
+  "description": "Daily laser-routing logic puzzle with 9x9 Mega Circuits and shareable custom boards.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

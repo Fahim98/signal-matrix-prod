@@ -22,6 +22,7 @@ import {
   VolumeX,
   Zap,
 } from 'lucide-react';
+import { AdminDashboard } from './components/AdminDashboard';
 import { DailyComparisonChart } from './components/DailyComparisonChart';
 import { HowToPlayModal } from './components/HowToPlayModal';
 import { LevelEditor } from './components/LevelEditor';
@@ -94,13 +95,88 @@ interface ModeBoardSnapshot {
   solved: boolean;
 }
 
+interface GameAppProps {
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
+}
+
+function isAdminPath(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.location.pathname === '/admin' || window.location.pathname === '/admin/';
+}
+
 /**
- * Root application component coordinating:
+ * Root router switching between the `/admin` analytics view and the game SPA.
+ */
+export function App() {
+  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(() => isAdminPath());
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      const saved = localStorage.getItem('signal-matrix-theme');
+      if (saved === 'dark' || saved === 'light') return saved;
+      return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      localStorage.setItem('signal-matrix-theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setIsAdminRoute(isAdminPath());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    let robotsMeta = document.querySelector<HTMLMetaElement>('meta[name="robots"]');
+    if (isAdminRoute) {
+      if (!robotsMeta) {
+        robotsMeta = document.createElement('meta');
+        robotsMeta.name = 'robots';
+        document.head.appendChild(robotsMeta);
+      }
+      robotsMeta.content = 'noindex, nofollow';
+    } else if (robotsMeta) {
+      robotsMeta.content = 'index, follow';
+    }
+  }, [isAdminRoute]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
+  }, []);
+
+  const exitAdminRoute = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/');
+    }
+    setIsAdminRoute(false);
+  }, []);
+
+  if (isAdminRoute) {
+    return <AdminDashboard onBackToGame={exitAdminRoute} />;
+  }
+
+  return <GameApp theme={theme} onToggleTheme={toggleTheme} />;
+}
+
+/**
+ * Main game component coordinating:
  * - Mode switching (Daily, Practice, Mega 9×9 Circuit, Shared Custom Level, Level Editor)
  * - Optical piece placement, cycling, undo/reset, and hints
  * - Live raytrace evaluation, sound cues, light/dark theme, and result sharing
  */
-export function App() {
+function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
   const [todayKey, setTodayKey] = useState<string>(() => getCanonicalDateKey());
   const dailyPuzzle = useMemo(() => getDailyPuzzleForDateKey(todayKey), [todayKey]);
 
@@ -197,15 +273,6 @@ export function App() {
   const practiceSnapshotRef = useRef<ModeBoardSnapshot | null>(null);
   const megaSnapshotRef = useRef<ModeBoardSnapshot | null>(null);
   const customSnapshotRef = useRef<ModeBoardSnapshot | null>(null);
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    try {
-      const saved = localStorage.getItem('signal-matrix-theme');
-      if (saved === 'dark' || saved === 'light') return saved;
-      return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-    } catch {
-      return 'light';
-    }
-  });
   const [muted, setMuted] = useState<boolean>(false);
   const [showHelp, setShowHelp] = useState<boolean>(() => {
     try {
@@ -1125,19 +1192,6 @@ export function App() {
   const toggleMute = () => {
     sound.muted = !muted;
     setMuted(!muted);
-  };
-
-  useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme);
-    try {
-      localStorage.setItem('signal-matrix-theme', theme);
-    } catch {
-      // ignore storage errors
-    }
-  }, [theme]);
-
-  const toggleTheme = () => {
-    setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
   };
 
   const scoreInfo = calculatePuzzleScore({
