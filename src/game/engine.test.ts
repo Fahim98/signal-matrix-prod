@@ -503,21 +503,24 @@ describe('varied daily difficulty, score sharing, and friend link parsing', () =
     expect(targetCounts.size).toBeGreaterThanOrEqual(2);
   });
 
-  it('formats spoiler-free score & time share text without emoji grid lines', () => {
+  it('formats spoiler-free score, time, and play URL share text without emoji grid lines', () => {
     const puzzle = getDailyPuzzleForDateKey('2026-12-04');
     const sim = simulateCircuit(puzzle, puzzle.solutionNodes);
     const text = buildShareText(puzzle, puzzle.solutionNodes, sim, 42, 0);
 
     expect(text).toContain(`SIGNAL MATRIX #${puzzle.puzzleNumber}`);
-    expect(text).toContain('Score: 100/100');
-    expect(text).toContain('Time: 00:42');
+    expect(text).toContain('Score: 100/100 • Time: 00:42');
     expect(text).toContain('On Par');
+    expect(text).toContain('play here: https://signalmatrix.vercel.app/');
     expect(text).not.toMatch(/[🟦🟩⬛🔹▫️]/);
 
     const hintText = buildShareText(puzzle, puzzle.solutionNodes, sim, 75, 1);
-    expect(hintText).toContain('Score: 85/100');
-    expect(hintText).toContain('Time: 01:15');
+    expect(hintText).toContain('Score: 85/100 • Time: 01:15');
     expect(hintText).toContain('1 hint');
+
+    const customShort = { ...puzzle, isCustom: true, shortId: 'ZyX987' };
+    const customText = buildShareText(customShort, puzzle.solutionNodes, sim, 19, 0);
+    expect(customText).toContain('play here: https://signalmatrix.vercel.app/?c=ZyX987');
   });
 
   it('detects and decodes pasted friend circuit links cleanly', async () => {

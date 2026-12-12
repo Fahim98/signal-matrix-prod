@@ -5,6 +5,7 @@ import {
   isValidDateKey,
 } from './dailyCore.ts';
 import { generatePuzzle } from './generator.ts';
+import { buildCustomShareUrl, buildShortCustomShareUrl } from './shareCode.ts';
 import type { DailyStats, Difficulty, PlacedNodes, Puzzle, SimulationResult } from './types.ts';
 
 export {
@@ -204,15 +205,37 @@ export function formatDuration(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+const CANONICAL_GAME_URL = 'https://signalmatrix.vercel.app/';
+
+function resolveGameShareUrl(puzzle: Puzzle, explicitUrl?: string): string {
+  if (explicitUrl?.trim()) return explicitUrl.trim();
+  const baseUrl =
+    typeof window !== 'undefined' && window.location?.origin
+      ? `${window.location.origin}/`
+      : CANONICAL_GAME_URL;
+
+  if (puzzle.isCustom) {
+    const customTarget = puzzle.shortId
+      ? buildShortCustomShareUrl(puzzle.shortId)
+      : buildCustomShareUrl(puzzle);
+    return customTarget.startsWith('http')
+      ? customTarget
+      : `${baseUrl.replace(/\/$/, '')}/${customTarget}`;
+  }
+
+  return baseUrl;
+}
+
 /**
- * Generates a concise, spoiler-free score & time share card for chat/social media.
+ * Generates a concise, spoiler-free score & time share card with play URL for chat/social media.
  */
 export function buildShareText(
   puzzle: Puzzle,
   placed: PlacedNodes,
   sim: SimulationResult,
   elapsedSec: number,
-  hintsUsed: number
+  hintsUsed: number,
+  shareUrl?: string
 ): string {
   const nodesUsed = Object.keys(placed).length;
   const { score, boltEmoji, onPar } = calculatePuzzleScore({
@@ -233,10 +256,12 @@ export function buildShareText(
         : ' • No Bonus Star'
       : '';
   const hintTag = hintsUsed > 0 ? ` • ${hintsUsed} hint${hintsUsed > 1 ? 's' : ''}` : '';
+  const playUrl = resolveGameShareUrl(puzzle, shareUrl);
 
   return [
     `${title} ${boltEmoji}`,
     `Score: ${score}/100 • Time: ${formatDuration(elapsedSec)}`,
     `Pieces: ${nodesUsed}/${puzzle.parNodes} (${parTag})${bonusTag}${hintTag}`,
+    `play here: ${playUrl}`,
   ].join('\n');
 }
