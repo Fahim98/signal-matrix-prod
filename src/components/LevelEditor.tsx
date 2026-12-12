@@ -343,7 +343,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({ onPlayCustom, onToast 
             />
           </div>
 
-          <div className="editor-field" style={{ flex: '0 0 auto' }}>
+          <div className="editor-field editor-field-auto">
             <span className="editor-group-label">Board Size</span>
             <div className="practice-bar">
               {[5, 6, 7, 9].map((s) => (
@@ -464,7 +464,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({ onPlayCustom, onToast 
 
       {subMode === 'paint' ? (
         <div className="dock">
-          <div className="tool-group" role="toolbar" aria-label="Build Tools">
+          <div className="tool-group tool-group-paint" role="toolbar" aria-label="Build Tools">
             <button
               type="button"
               className={`tool-btn ${brush === 'emitter' ? 'active' : ''}`}

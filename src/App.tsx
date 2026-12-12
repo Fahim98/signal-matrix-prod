@@ -1391,7 +1391,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
                   {nodesUsed} / {puzzle.maxNodes}
                 </span>
               </div>
-              <div className="hud-pill">
+              <div className="hud-pill hud-time-pill">
                 <span className="hud-label">Time</span>
                 <div className="hud-time-row">
                   <span className="hud-value mono">{formatDuration(elapsedSec)}</span>
