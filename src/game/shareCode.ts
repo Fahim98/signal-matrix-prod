@@ -1,4 +1,5 @@
-import { Coord, Difficulty, Direction, FixedCell, PlacedNodes, Puzzle } from './types';
+import { isDirection, normalizeCustomPuzzle } from './customLevel.ts';
+import type { FixedCell, PlacedNodes, Puzzle } from './types.ts';
 
 /**
  * Compact wire format for sharing custom levels via URL query parameters (`?level=...`)
@@ -15,7 +16,7 @@ import { Coord, Difficulty, Direction, FixedCell, PlacedNodes, Puzzle } from './
 interface EncodedLevelV1 {
   v: 1;
   n: string; // level title
-  s: number; // grid size (5..7)
+  s: number; // grid size (5..9)
   p: number; // parNodes
   m: number; // maxNodes
   x: number; // maxSplitters
@@ -23,7 +24,26 @@ interface EncodedLevelV1 {
   sol?: PlacedNodes; // optional verified solution (from creator test-play)
 }
 
-const VALID_DIRS = new Set<Direction>(['N', 'E', 'S', 'W']);
+const CHAR_TO_CELL: Record<string, FixedCell | undefined> = {
+  '.': { type: 'empty' },
+  T: { type: 'target' },
+  '#': { type: 'wall' },
+  H: { type: 'hazard' },
+  B: { type: 'bonus' },
+};
+
+/**
+ * Stable short ID for a share token. Hashes the whole token: every token begins with the same
+ * encoded `{"v":1,"n` prefix, so slicing its start gave every shared level the same ID.
+ */
+function hashToken(token: string): string {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < token.length; i++) {
+    h ^= token.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
 
 /** Encodes a UTF-8 string into URL-safe Base64 (no '+', '/', or '=' padding). */
 function toBase64Url(input: string): string {
@@ -112,94 +132,34 @@ export function decodeCustomLevel(rawInput: string): Puzzle | null {
 
     const parsed = JSON.parse(fromBase64Url(token)) as Partial<EncodedLevelV1>;
     if (parsed.v !== 1) return null;
-    if (typeof parsed.s !== 'number' || parsed.s < 5 || parsed.s > 9) return null;
-    if (typeof parsed.g !== 'string' || parsed.g.length !== parsed.s * parsed.s) return null;
-
     const size = parsed.s;
-    const grid: FixedCell[][] = Array.from({ length: size }, () =>
-      Array.from({ length: size }, () => ({ type: 'empty' }))
+    if (typeof size !== 'number' || !Number.isInteger(size)) return null;
+    if (typeof parsed.g !== 'string' || parsed.g.length !== size * size) return null;
+
+    const grid: FixedCell[][] = [];
+    for (let r = 0; r < size; r++) {
+      const row: FixedCell[] = [];
+      for (let c = 0; c < size; c++) {
+        const ch = parsed.g[r * size + c];
+        const cell = isDirection(ch) ? { type: 'emitter' as const, dir: ch } : CHAR_TO_CELL[ch];
+        if (!cell) return null;
+        row.push({ ...cell });
+      }
+      grid.push(row);
+    }
+
+    return normalizeCustomPuzzle(
+      {
+        size,
+        grid,
+        label: parsed.n,
+        parNodes: parsed.p,
+        maxNodes: parsed.m,
+        maxSplitters: parsed.x,
+        solutionNodes: parsed.sol,
+      },
+      `custom-${hashToken(token)}`
     );
-
-    let emitter: { r: number; c: number; dir: Direction } | null = null;
-    const targets: Coord[] = [];
-    const bonuses: Coord[] = [];
-
-    for (let i = 0; i < parsed.g.length; i++) {
-      const r = Math.floor(i / size);
-      const c = i % size;
-      const ch = parsed.g[i];
-
-      if (VALID_DIRS.has(ch as Direction)) {
-        if (emitter) return null; // Only one emitter allowed
-        const dir = ch as Direction;
-        emitter = { r, c, dir };
-        grid[r][c] = { type: 'emitter', dir };
-      } else if (ch === 'T') {
-        grid[r][c] = { type: 'target' };
-        targets.push({ r, c });
-      } else if (ch === '#') {
-        grid[r][c] = { type: 'wall' };
-      } else if (ch === 'H') {
-        grid[r][c] = { type: 'hazard' };
-      } else if (ch === 'B') {
-        grid[r][c] = { type: 'bonus' };
-        bonuses.push({ r, c });
-      } else if (ch !== '.') {
-        return null;
-      }
-    }
-
-    if (!emitter || targets.length === 0) return null;
-
-    const difficulty: Difficulty =
-      size === 5 ? 'warmup' : size === 7 ? 'expert' : size >= 9 ? 'mega' : 'daily';
-    const rawMaxNodes = Number(parsed.m);
-    const maxNodes =
-      parsed.m !== undefined && Number.isFinite(rawMaxNodes)
-        ? Math.max(1, Math.min(20, Math.round(rawMaxNodes)))
-        : 6;
-    const rawPar = Number(parsed.p);
-    const parNodes =
-      parsed.p !== undefined && Number.isFinite(rawPar)
-        ? Math.max(1, Math.min(maxNodes, Math.round(rawPar)))
-        : maxNodes;
-    const rawSplitters = Number(parsed.x);
-    const maxSplitters =
-      parsed.x !== undefined && Number.isFinite(rawSplitters)
-        ? Math.max(0, Math.min(10, Math.round(rawSplitters)))
-        : 2;
-    const label = typeof parsed.n === 'string' && parsed.n.trim() ? parsed.n.trim().slice(0, 32) : 'Custom Matrix';
-
-    // Validate optional solutionNodes strictly (must sit in bounds on an empty tile)
-    const solutionNodes: PlacedNodes = {};
-    if (parsed.sol && typeof parsed.sol === 'object') {
-      for (const [k, tool] of Object.entries(parsed.sol)) {
-        if (tool !== 'slash' && tool !== 'backslash' && tool !== 'splitter') continue;
-        const match = k.match(/^(\d+),(\d+)$/);
-        if (!match) continue;
-        const sr = Number(match[1]);
-        const sc = Number(match[2]);
-        if (sr >= 0 && sr < size && sc >= 0 && sc < size && grid[sr][sc].type === 'empty') {
-          solutionNodes[k] = tool;
-        }
-      }
-    }
-
-    return {
-      id: `custom-${token.slice(0, 12)}`,
-      label,
-      difficulty,
-      size,
-      emitter,
-      grid,
-      targets,
-      bonuses,
-      parNodes,
-      maxNodes,
-      maxSplitters,
-      solutionNodes,
-      isCustom: true,
-    };
   } catch {
     return null;
   }

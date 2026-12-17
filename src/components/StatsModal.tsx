@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Award, Check, Copy, Flame, RefreshCw, Trash2, Trophy, X } from 'lucide-react';
-import { CommunityComparison, DailyStats } from '../game/types';
+import type { CommunityComparison, DailyStats } from '../game/types';
 import { DailyComparisonChart } from './DailyComparisonChart';
 
 interface StatsModalProps {
@@ -54,7 +54,7 @@ export const StatsModal: React.FC<StatsModalProps> = ({
           <div className="stat-box">
             <Trophy size={18} className="stat-icon-cyan" />
             <span className="stat-num">{stats.won}</span>
-            <span className="stat-label">Solved</span>
+            <span className="stat-label">Solved ({winRate}%)</span>
           </div>
           <div className="stat-box">
             <Flame size={18} className="stat-icon-amber" />
@@ -68,7 +68,7 @@ export const StatsModal: React.FC<StatsModalProps> = ({
           </div>
           <div className="stat-box">
             <span className="stat-num">{stats.maxStreak}</span>
-            <span className="stat-label">Best Streak ({winRate}%)</span>
+            <span className="stat-label">Best Streak</span>
           </div>
         </div>
 

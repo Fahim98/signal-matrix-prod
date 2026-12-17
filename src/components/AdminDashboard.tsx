@@ -9,7 +9,8 @@ import {
   ShieldCheck,
   Users,
 } from 'lucide-react';
-import { AdminAnalyticsResponse, fetchAdminAnalytics } from '../game/api';
+import { fetchAdminAnalytics } from '../game/api';
+import type { AdminAnalyticsResponse } from '../game/api';
 
 const ADMIN_SESSION_KEY = 'signal-matrix-admin-token';
 

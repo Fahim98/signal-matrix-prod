@@ -4,7 +4,9 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ANONYMOUS_PLAYER_ID,
   ValidationError,
+  emptyPlayerStats,
   getAdminAnalytics,
   getCommunityComparison,
   getCustomLevel,
@@ -97,41 +99,11 @@ async function readJsonBody(req) {
   }
 }
 
-const VALID_CELL_TYPES = new Set(['empty', 'emitter', 'target', 'wall', 'hazard', 'bonus']);
-const VALID_DIRS = new Set(['N', 'E', 'S', 'W']);
-
-/** Validates custom puzzle geometry before storing it in SQLite. */
-function isValidCustomPuzzle(body) {
-  if (!body || typeof body !== 'object') return false;
-  const size = Number(body.size);
-  if (!Number.isInteger(size) || size < 5 || size > 9) return false;
-  if (!Array.isArray(body.grid) || body.grid.length !== size) return false;
-
-  let emitterCount = 0;
-  let targetCount = 0;
-  for (let r = 0; r < size; r++) {
-    const row = body.grid[r];
-    if (!Array.isArray(row) || row.length !== size) return false;
-    for (let c = 0; c < size; c++) {
-      const cell = row[c];
-      if (!cell || typeof cell !== 'object' || !VALID_CELL_TYPES.has(cell.type)) return false;
-      if (cell.type === 'emitter') {
-        if (!VALID_DIRS.has(cell.dir)) return false;
-        emitterCount++;
-      } else if (cell.type === 'target') {
-        targetCount++;
-      }
-    }
-  }
-
-  return emitterCount === 1 && targetCount >= 1 && Array.isArray(body.targets) && body.targets.length === targetCount;
-}
-
 function resolvePlayerId(req, url) {
   const headerId = req.headers['x-player-id'];
   const queryId = url.searchParams.get('playerId');
   const raw = (typeof headerId === 'string' ? headerId : queryId || '').trim();
-  return raw.slice(0, 64) || 'anonymous';
+  return raw.slice(0, 64) || ANONYMOUS_PLAYER_ID;
 }
 
 function resolveRequestCountry(req) {
@@ -158,6 +130,49 @@ function classifyApiRoute(method, pathname) {
   return null;
 }
 
+/**
+ * Best-effort client IP for rate limiting. Vercel sets `x-real-ip` / `x-forwarded-for` itself;
+ * when running `server/index.mjs` directly, put it behind a proxy that does the same, since
+ * these headers are client-controlled otherwise.
+ */
+function resolveClientIp(req) {
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) return realIp.trim();
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) return forwarded.split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+/**
+ * Fixed-window rate limiter kept in memory. On serverless platforms each warm instance keeps
+ * its own counts, so this is a speed bump against scripted spam rather than a hard global cap.
+ */
+function createFixedWindowLimiter({ max, windowMs }) {
+  const windows = new Map();
+  return {
+    hit(key, nowMs) {
+      if (windows.size > 5000) {
+        for (const [k, w] of windows) {
+          if (nowMs - w.startMs >= windowMs) windows.delete(k);
+        }
+      }
+      let entry = windows.get(key);
+      if (!entry || nowMs - entry.startMs >= windowMs) {
+        entry = { startMs: nowMs, count: 0 };
+        windows.set(key, entry);
+      }
+      entry.count += 1;
+      if (entry.count > max) {
+        return {
+          allowed: false,
+          retryAfterSec: Math.max(1, Math.ceil((entry.startMs + windowMs - nowMs) / 1000)),
+        };
+      }
+      return { allowed: true, retryAfterSec: 0 };
+    },
+  };
+}
+
 function verifyBearerToken(authHeader, expectedToken) {
   if (typeof authHeader !== 'string') return false;
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
@@ -176,12 +191,16 @@ export function createRequestListener({
   distDir = path.resolve(process.cwd(), 'dist'),
   now = () => Date.now(),
   adminToken = process.env.ADMIN_TOKEN,
+  levelCreateLimit = { max: 20, windowMs: 10 * 60_000 },
 }) {
+  const distRoot = distDir === null ? null : path.resolve(distDir);
+  const levelCreateLimiter = createFixedWindowLimiter(levelCreateLimit);
+
   return async (req, res) => {
     let pathname = '/';
     let method = 'GET';
     let nowMs = now();
-    let playerId = 'anonymous';
+    let playerId = ANONYMOUS_PLAYER_ID;
     let responseStatus = 200;
 
     const replyJson = (status, data, extraHeaders) => {
@@ -268,11 +287,21 @@ export function createRequestListener({
           return replyJson(400, { error: dateCheck.error });
         }
 
+        // Requests without a player ID all resolve to 'anonymous'. Letting them play would make
+        // every such client share one Daily session, so they may only read community data.
+        const isAnonymous = playerId === ANONYMOUS_PLAYER_ID;
+        if (access === 'mutate' && isAnonymous) {
+          return replyJson(400, {
+            error: 'A player ID (X-Player-Id header) is required to play the Daily.',
+          });
+        }
+        const viewerId = isAnonymous ? null : playerId;
+
         if (!action && method === 'GET') {
           const [session, stats, community] = await Promise.all([
-            getDailySession(db, playerId, dateKey, nowMs),
-            getPlayerStats(db, playerId, dateKey, nowMs),
-            getCommunityComparison(db, dateKey, playerId, nowMs),
+            viewerId ? getDailySession(db, viewerId, dateKey, nowMs) : null,
+            viewerId ? getPlayerStats(db, viewerId, dateKey, nowMs) : emptyPlayerStats(),
+            getCommunityComparison(db, dateKey, viewerId, nowMs),
           ]);
           return replyJson(200, {
             session,
@@ -284,7 +313,7 @@ export function createRequestListener({
         }
 
         if (action === 'community' && method === 'GET') {
-          const community = await getCommunityComparison(db, dateKey, playerId, nowMs);
+          const community = await getCommunityComparison(db, dateKey, viewerId, nowMs);
           return replyJson(200, community);
         }
 
@@ -321,10 +350,16 @@ export function createRequestListener({
 
       // Custom level short-link routes: POST /api/levels, GET /api/levels/:shortId, POST /api/levels/:shortId/solve
       if (pathname === '/api/levels' && method === 'POST') {
-        const body = await readJsonBody(req);
-        if (!isValidCustomPuzzle(body)) {
-          return replyJson(400, { error: 'Invalid custom puzzle payload' });
+        const limit = levelCreateLimiter.hit(resolveClientIp(req), nowMs);
+        if (!limit.allowed) {
+          return replyJson(
+            429,
+            { error: 'Too many custom levels created. Please wait a few minutes and try again.' },
+            { 'Retry-After': String(limit.retryAfterSec) }
+          );
         }
+        const body = await readJsonBody(req);
+        // saveCustomLevel normalizes the payload and throws ValidationError (-> 400) if it is unplayable.
         const saved = await saveCustomLevel(db, body);
         return replyJson(201, saved);
       }
@@ -343,21 +378,34 @@ export function createRequestListener({
         return replyJson(200, level);
       }
 
+      // Unknown API paths get a JSON 404 rather than falling through to the SPA's index.html.
+      if (pathname === '/api' || pathname.startsWith('/api/')) {
+        return replyJson(404, { error: 'Not found' });
+      }
+
       // Serve production static files from `dist/` when built (single-port production deployment)
-      if (distDir !== null && method === 'GET' && fs.existsSync(distDir)) {
+      if (distRoot !== null && method === 'GET' && fs.existsSync(distRoot)) {
         const safePath = pathname === '/' ? '/index.html' : pathname;
-        const resolved = path.resolve(distDir, `.${safePath}`);
+        const resolved = path.resolve(distRoot, `.${safePath}`);
+        // Compare against the root plus a separator, so a sibling such as `dist-old/` can't match.
+        const insideDist = resolved.startsWith(distRoot + path.sep);
         const fileToServe =
-          resolved.startsWith(distDir) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()
+          insideDist && fs.existsSync(resolved) && fs.statSync(resolved).isFile()
             ? resolved
-            : path.join(distDir, 'index.html');
+            : path.join(distRoot, 'index.html');
 
         if (fs.existsSync(fileToServe)) {
           const ext = path.extname(fileToServe);
+          // Vite fingerprints everything under assets/, so it can be cached forever;
+          // index.html must be revalidated so new deploys are picked up.
+          const isHashedAsset = fileToServe.startsWith(path.join(distRoot, 'assets') + path.sep);
           res.writeHead(200, {
             'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+            'Cache-Control': isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
           });
-          fs.createReadStream(fileToServe).pipe(res);
+          const stream = fs.createReadStream(fileToServe);
+          stream.on('error', () => res.destroy());
+          stream.pipe(res);
           return;
         }
       }

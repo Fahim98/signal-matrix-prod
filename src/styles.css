@@ -1015,6 +1015,14 @@ button {
 }
 
 /* Custom Level Editor */
+.editor-host {
+  width: 100%;
+}
+
+.editor-host[hidden] {
+  display: none;
+}
+
 .editor-shell {
   width: 100%;
   display: flex;
@@ -1486,6 +1494,13 @@ button {
   background: var(--bg-subtle);
   padding: 3px 9px;
   border-radius: 999px;
+}
+
+.comparison-sample-note {
+  margin: 0;
+  font-size: 0.74rem;
+  line-height: 1.45;
+  color: var(--text-muted);
 }
 
 .percentile-callout {

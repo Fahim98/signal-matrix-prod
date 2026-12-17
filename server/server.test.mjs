@@ -4,10 +4,11 @@ import { execFileSync } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { afterEach, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openDatabase } from './db.mjs';
-import { createRequestListener } from './index.mjs';
+import { createAppServer, createRequestListener } from './index.mjs';
 import { createVercelHandler } from './vercel.mjs';
 import { getDailyPuzzleForDateKey } from '../src/game/dailyCore.ts';
 
@@ -25,6 +26,7 @@ describe('backend SQLite API & canonical Daily mode', () => {
     initialNowMs = Date.parse('2026-12-01T12:00:00Z'),
     libsqlClient = null,
     adminToken = '',
+    levelCreateLimit,
   } = {}) {
     let nowMs = initialNowMs;
     const db = libsqlClient
@@ -35,6 +37,7 @@ describe('backend SQLite API & canonical Daily mode', () => {
       distDir: '__nonexistent__',
       now: () => nowMs,
       adminToken,
+      ...(levelCreateLimit ? { levelCreateLimit } : {}),
     });
     cleanups.push(() => db.close());
 
@@ -595,6 +598,56 @@ describe('backend SQLite API & canonical Daily mode', () => {
     assert.equal(getRes.json.isCustom, true);
   });
 
+  it('normalizes custom levels from their grid and never serves a malformed stored level', async () => {
+    const { call, db } = await setupApp();
+
+    const grid = Array.from({ length: 5 }, () =>
+      Array.from({ length: 5 }, () => ({ type: 'empty' }))
+    );
+    grid[0][1] = { type: 'emitter', dir: 'S' };
+    grid[3][3] = { type: 'target' };
+
+    // Forged emitter/targets, missing bonuses & solutionNodes, junk limits and an extra field.
+    const createRes = await call('POST', '/api/levels', {
+      body: {
+        size: 5,
+        grid,
+        emitter: { r: 'x', c: 99 },
+        targets: ['junk'],
+        maxNodes: 'lots',
+        label: 'Forged',
+        injected: '<script>',
+      },
+    });
+    assert.equal(createRes.status, 201);
+
+    const getRes = await call('GET', `/api/levels/${createRes.json.shortId}`);
+    assert.equal(getRes.status, 200);
+    assert.deepEqual(getRes.json.emitter, { r: 0, c: 1, dir: 'S' });
+    assert.deepEqual(getRes.json.targets, [{ r: 3, c: 3 }]);
+    assert.deepEqual(getRes.json.bonuses, []);
+    assert.deepEqual(getRes.json.solutionNodes, {});
+    assert.equal(getRes.json.maxNodes, 6);
+    assert.equal('injected' in getRes.json, false);
+
+    const twoEmitters = grid.map((row) => row.map((cell) => ({ ...cell })));
+    twoEmitters[4][4] = { type: 'emitter', dir: 'N' };
+    const badRes = await call('POST', '/api/levels', { body: { size: 5, grid: twoEmitters } });
+    assert.equal(badRes.status, 400);
+
+    // A row saved before server-side normalization existed, with no grid at all.
+    await db.run(
+      `INSERT INTO custom_levels (short_id, title, payload_json, plays, solves, created_at)
+       VALUES ('legacy1', 'Legacy', ?, 0, 0, ?)`,
+      JSON.stringify({ size: 5, label: 'Legacy' }),
+      new Date().toISOString()
+    );
+    const legacyRes = await call('GET', '/api/levels/legacy1');
+    assert.equal(legacyRes.status, 404);
+    const legacyRow = await db.get("SELECT plays FROM custom_levels WHERE short_id = 'legacy1'");
+    assert.equal(Number(legacyRow.plays), 0);
+  });
+
   it('expires currentStreak when a player missed yesterday', async () => {
     const { call, advanceMs, setNowMs } = await setupApp({
       initialNowMs: Date.parse('2026-11-28T12:00:00Z'),
@@ -853,5 +906,164 @@ describe('backend SQLite API & canonical Daily mode', () => {
       assert.equal(row.playerHash.includes('player-us-1'), false);
       assert.notEqual(row.country, 'FR');
     }
+  });
+
+  it('never gives requests without a player ID a shared Daily session', async () => {
+    const { call, db } = await setupApp({ initialNowMs: Date.parse('2026-12-01T12:00:00Z') });
+    const dateKey = '2026-12-01';
+
+    const anonStart = await call('POST', `/api/daily/${dateKey}/start`, { body: {} });
+    assert.equal(anonStart.status, 400);
+
+    // A session an older client created under the shared 'anonymous' ID must not leak to others.
+    await db.run(
+      `INSERT INTO daily_sessions
+        (player_id, date_key, started_at, placed_json, hints_used, completed, elapsed_sec, par_nodes, updated_at)
+       VALUES ('anonymous', ?, ?, '{"1,1":"slash"}', 2, 0, 0, 4, ?)`,
+      dateKey,
+      Date.parse('2026-12-01T11:00:00Z'),
+      new Date().toISOString()
+    );
+    const anonBoot = await call('GET', `/api/daily/${dateKey}`);
+    assert.equal(anonBoot.status, 200);
+    assert.equal(anonBoot.json.session, null);
+    assert.equal(anonBoot.json.stats.played, 0);
+    assert.equal(anonBoot.json.community.userResult, null);
+
+    const namedStart = await call('POST', `/api/daily/${dateKey}/start`, {
+      playerId: 'p-real',
+      body: {},
+    });
+    assert.equal(namedStart.status, 200);
+  });
+
+  it('counts abandoned past Daily days as played, but not an unfinished puzzle today', async () => {
+    const { call, setNowMs } = await setupApp({ initialNowMs: Date.parse('2026-12-01T12:00:00Z') });
+
+    await call('POST', '/api/daily/2026-12-01/start', { playerId: 'quitter', body: {} });
+    const sameDay = await call('GET', '/api/daily/2026-12-01', { playerId: 'quitter' });
+    assert.equal(sameDay.json.stats.played, 0);
+
+    setNowMs(Date.parse('2026-12-02T12:00:00Z'));
+    await call('POST', '/api/daily/2026-12-02/start', { playerId: 'quitter', body: {} });
+    setNowMs(Date.parse('2026-12-02T12:00:30Z'));
+    const puzzle = getDailyPuzzleForDateKey('2026-12-02');
+    const submit = await call('POST', '/api/daily/2026-12-02/submit', {
+      playerId: 'quitter',
+      body: { placed: puzzle.solutionNodes },
+    });
+    assert.equal(submit.status, 200);
+    assert.equal(submit.json.stats.won, 1);
+    assert.equal(submit.json.stats.played, 2);
+  });
+
+  it('keeps the sample baseline off past dates and drops it once enough real players solve', async () => {
+    const { call, db } = await setupApp({ initialNowMs: Date.parse('2026-12-01T12:00:00Z') });
+
+    const past = await call('GET', '/api/daily/2026-11-20/community', { playerId: 'viewer' });
+    assert.equal(past.status, 200);
+    assert.equal(past.json.totalPlayers, 0);
+    const pastRows = await db.get(
+      "SELECT COUNT(*) AS cnt FROM daily_submissions WHERE date_key = '2026-11-20'"
+    );
+    assert.equal(Number(pastRows.cnt), 0);
+
+    const early = await call('GET', '/api/daily/2026-12-01/community', { playerId: 'viewer' });
+    assert.equal(early.json.includesSampleData, true);
+    assert.equal(early.json.realPlayers, 0);
+    assert.equal(early.json.totalPlayers, 64);
+    assert.equal(early.json.tierBuckets.find((b) => b.id === 'b2').label, '⚡⚡ Strong (65–85 pts)');
+
+    for (let i = 0; i < 30; i++) {
+      await db.run(
+        `INSERT INTO daily_submissions
+          (date_key, player_id, elapsed_sec, nodes_used, par_nodes, bonus_complete, hints_used, is_seed, created_at)
+         VALUES ('2026-12-01', ?, 50, 4, 4, 1, 0, 0, ?)`,
+        `real-${i}`,
+        new Date().toISOString()
+      );
+    }
+    const later = await call('GET', '/api/daily/2026-12-01/community', { playerId: 'viewer' });
+    assert.equal(later.json.includesSampleData, false);
+    assert.equal(later.json.realPlayers, 30);
+    assert.equal(later.json.totalPlayers, 30);
+  });
+
+  it('rate limits custom level creation per client', async () => {
+    const { call, advanceMs } = await setupApp({
+      levelCreateLimit: { max: 2, windowMs: 60_000 },
+    });
+    const grid = Array.from({ length: 5 }, () =>
+      Array.from({ length: 5 }, () => ({ type: 'empty' }))
+    );
+    grid[0][1] = { type: 'emitter', dir: 'S' };
+    grid[3][3] = { type: 'target' };
+    const body = { size: 5, grid, label: 'Spam' };
+
+    assert.equal((await call('POST', '/api/levels', { body })).status, 201);
+    assert.equal((await call('POST', '/api/levels', { body })).status, 201);
+    const limited = await call('POST', '/api/levels', { body });
+    assert.equal(limited.status, 429);
+    assert.ok(Number(limited.headers['Retry-After']) > 0);
+
+    advanceMs(60_000);
+    assert.equal((await call('POST', '/api/levels', { body })).status, 201);
+  });
+
+  it('prunes analytics logs older than the retention window', async () => {
+    const { call, db } = await setupApp({ initialNowMs: Date.parse('2026-12-01T12:00:00Z') });
+    const insertLog = (dateKey) =>
+      db.run(
+        `INSERT INTO api_request_logs
+          (created_at, date_key, country, method, route_group, path, status_code, player_id_hash)
+         VALUES (?, ?, 'US', 'GET', 'daily:bootstrap', '/api/daily/x', 200, 'abc')`,
+        `${dateKey}T00:00:00.000Z`,
+        dateKey
+      );
+    await insertLog('2026-01-01');
+    await insertLog('2026-11-30');
+
+    await call('GET', '/api/daily/2026-12-01/community', { playerId: 'p-logger' });
+
+    const oldRows = await db.get(
+      "SELECT COUNT(*) AS cnt FROM api_request_logs WHERE date_key = '2026-01-01'"
+    );
+    const recentRows = await db.get(
+      "SELECT COUNT(*) AS cnt FROM api_request_logs WHERE date_key = '2026-11-30'"
+    );
+    assert.equal(Number(oldRows.cnt), 0);
+    assert.equal(Number(recentRows.cnt), 1);
+  });
+
+  it('serves built files with cache headers and returns JSON 404s for unknown API paths', async () => {
+    const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sm-dist-'));
+    fs.mkdirSync(path.join(distDir, 'assets'));
+    fs.writeFileSync(path.join(distDir, 'index.html'), '<!doctype html><title>app</title>');
+    fs.writeFileSync(path.join(distDir, 'assets', 'app-abc123.js'), 'console.log(1);');
+
+    const db = await openDatabase(':memory:');
+    const server = createAppServer({ db, distDir });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => {
+      server.closeAllConnections();
+      server.close();
+      db.close();
+      fs.rmSync(distDir, { recursive: true, force: true });
+    });
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    const asset = await fetch(`${base}/assets/app-abc123.js`);
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get('cache-control'), /immutable/);
+    assert.equal(await asset.text(), 'console.log(1);');
+
+    const spa = await fetch(`${base}/some/client/route`);
+    assert.equal(spa.status, 200);
+    assert.equal(spa.headers.get('cache-control'), 'no-cache');
+    assert.match(await spa.text(), /<title>app<\/title>/);
+
+    const api = await fetch(`${base}/api/does-not-exist`);
+    assert.equal(api.status, 404);
+    assert.equal((await api.json()).error, 'Not found');
   });
 });

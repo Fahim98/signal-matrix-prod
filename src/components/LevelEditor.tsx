@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -17,9 +17,14 @@ import {
 } from 'lucide-react';
 import { apiSaveCustomLevel, resolveSharedPuzzleInput } from '../game/api';
 import { simulateCircuit } from '../game/raytrace';
-import { buildCustomShareUrl, buildShortCustomShareUrl } from '../game/shareCode';
-import { sound } from '../game/sound';
 import {
+  buildCustomShareUrl,
+  buildShortCustomShareUrl,
+  encodeCustomLevel,
+} from '../game/shareCode';
+import { sound } from '../game/sound';
+import { coordKey } from '../game/types';
+import type {
   Coord,
   Difficulty,
   Direction,
@@ -27,9 +32,9 @@ import {
   PlacedNodes,
   Puzzle,
   ToolType,
-  coordKey,
 } from '../game/types';
-import { EditorPaintBrush, MatrixBoard } from './MatrixBoard';
+import { MatrixBoard } from './MatrixBoard';
+import type { EditorPaintBrush } from './MatrixBoard';
 
 interface LevelEditorProps {
   onPlayCustom: (puzzle: Puzzle, options?: { animateTransfer?: boolean }) => void;
@@ -71,6 +76,7 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({ onPlayCustom, onToast 
   const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
   const [importInput, setImportInput] = useState<string>('');
   const [isOpeningLink, setIsOpeningLink] = useState<boolean>(false);
+  const lastSharedRef = useRef<{ contentKey: string; shortId: string } | null>(null);
 
   /** Rebuilds a live Puzzle object from the current grid for simulation & sharing. */
   const draftPuzzle: Puzzle = useMemo(() => {
@@ -289,15 +295,23 @@ export const LevelEditor: React.FC<LevelEditorProps> = ({ onPlayCustom, onToast 
       onToast('Add at least 1 Green Goal before sharing.');
       return;
     }
-    const saved = await apiSaveCustomLevel(draftPuzzle);
-    const url = saved
-      ? buildShortCustomShareUrl(saved.shortId)
-      : buildCustomShareUrl(draftPuzzle);
+    // Reuse the short link while the level is unchanged, rather than storing a new copy per click.
+    const contentKey = encodeCustomLevel(draftPuzzle);
+    let shortId =
+      lastSharedRef.current?.contentKey === contentKey ? lastSharedRef.current.shortId : null;
+    if (!shortId) {
+      const saved = await apiSaveCustomLevel(draftPuzzle);
+      if (saved) {
+        shortId = saved.shortId;
+        lastSharedRef.current = { contentKey, shortId };
+      }
+    }
+    const url = shortId ? buildShortCustomShareUrl(shortId) : buildCustomShareUrl(draftPuzzle);
     try {
       await navigator.clipboard.writeText(url);
       setCopiedUrl(true);
       onToast(
-        saved
+        shortId
           ? 'Short share link copied! Send it to a friend.'
           : 'Share link copied! Send it to a friend.'
       );

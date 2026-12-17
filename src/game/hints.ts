@@ -5,6 +5,43 @@ export interface HintSelection {
   key: string;
   tool: ToolType;
   nextPlaced: PlacedNodes;
+  /**
+   * 'place' adds a solution piece at `key`; 'remove' takes away the extra (non-solution) piece
+   * at `key` that blocks a board whose solution pieces are all already placed.
+   */
+  action: 'place' | 'remove';
+}
+
+/**
+ * Called when every solution piece is placed but the board still isn't solved, which means an
+ * extra player-placed piece is diverting the beam. Picks the extra piece whose removal helps most.
+ */
+function pickBlockingPieceToRemove(puzzle: Puzzle, placed: PlacedNodes): HintSelection | null {
+  const extras = Object.entries(placed).filter(([key, tool]) => puzzle.solutionNodes[key] !== tool);
+  if (extras.length === 0) return null;
+
+  const ranked = extras.map(([key, tool]) => {
+    const nextPlaced: PlacedNodes = { ...placed };
+    delete nextPlaced[key];
+    const sim = simulateCircuit(puzzle, nextPlaced);
+    return {
+      key,
+      tool,
+      nextPlaced,
+      solves: sim.solved,
+      hazardsCount: sim.hitHazards.size,
+      litTargets: sim.litTargets.size,
+    };
+  });
+
+  ranked.sort((a, b) => {
+    if (a.solves !== b.solves) return a.solves ? -1 : 1;
+    if (a.hazardsCount !== b.hazardsCount) return a.hazardsCount - b.hazardsCount;
+    return b.litTargets - a.litTargets;
+  });
+
+  const best = ranked[0];
+  return { key: best.key, tool: best.tool, nextPlaced: best.nextPlaced, action: 'remove' };
 }
 
 /**
@@ -45,9 +82,10 @@ function applySolutionNode(puzzle: Puzzle, basePlaced: PlacedNodes, key: string,
  */
 export function pickSafeNextHint(puzzle: Puzzle, placed: PlacedNodes): HintSelection | null {
   const missing = Object.entries(puzzle.solutionNodes).filter(([key, tool]) => placed[key] !== tool);
-  if (missing.length === 0) return null;
-
   const currentSim = simulateCircuit(puzzle, placed);
+  if (missing.length === 0) {
+    return currentSim.solved ? null : pickBlockingPieceToRemove(puzzle, placed);
+  }
 
   interface CandidateScore {
     key: string;
@@ -97,5 +135,6 @@ export function pickSafeNextHint(puzzle: Puzzle, placed: PlacedNodes): HintSelec
     key: best.key,
     tool: best.tool,
     nextPlaced: best.nextPlaced,
+    action: 'place',
   };
 }

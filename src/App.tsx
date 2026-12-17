@@ -60,10 +60,12 @@ import {
   loadDailyBoard,
   loadStats,
   recordDailyWin,
+  resolveDailyResumeState,
   saveDailyBoard,
 } from './game/daily';
 import { attachDailyRolloverWatcher } from './game/dailyRollover';
 import { pickSafeNextHint } from './game/hints';
+import type { HintSelection } from './game/hints';
 import { simulateCircuit } from './game/raytrace';
 import {
   buildCustomShareUrl,
@@ -71,7 +73,8 @@ import {
   decodeCustomLevel,
 } from './game/shareCode';
 import { sound } from './game/sound';
-import {
+import { coordKey } from './game/types';
+import type {
   CommunityComparison,
   DailySessionState,
   DailyStats,
@@ -79,7 +82,6 @@ import {
   PlacedNodes,
   Puzzle,
   ToolType,
-  coordKey,
 } from './game/types';
 
 type Mode = 'daily' | 'practice' | 'mega' | 'custom' | 'editor';
@@ -272,7 +274,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
   const backendDailySessionRef = useRef<DailySessionState | null>(null);
   const practiceSnapshotRef = useRef<ModeBoardSnapshot | null>(null);
   const megaSnapshotRef = useRef<ModeBoardSnapshot | null>(null);
-  const customSnapshotRef = useRef<ModeBoardSnapshot | null>(null);
+  const recordedCustomSolvesRef = useRef<Set<string>>(new Set());
   const [muted, setMuted] = useState<boolean>(false);
   const [showHelp, setShowHelp] = useState<boolean>(() => {
     try {
@@ -302,6 +304,9 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
   const splittersUsed = Object.values(placed).filter((t) => t === 'splitter').length;
   const hasSolutionHints = Object.keys(puzzle.solutionNodes).length > 0;
   const isDailyLocked = mode === 'daily' && !dailyStarted && !sim.solved;
+  // A completed Daily is read-only so the board (and Share Score) always match the recorded result.
+  const isDailyFinished = mode === 'daily' && dailyCompleted;
+  const isBoardFrozen = isDailyLocked || isDailyFinished;
 
   const clearTransitionTimers = useCallback(() => {
     for (const id of transitionTimersRef.current) {
@@ -598,12 +603,11 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
           placed,
           elapsedSec: elapsedSecRef.current,
           hintsUsed,
-          parNodes: dailyPuzzle.parNodes,
         });
       })();
     }, 500);
     return () => window.clearTimeout(id);
-  }, [mode, todayKey, placed, dailyStarted, sim.solved, dailyCompleted, hintsUsed, dailyPuzzle.parNodes]);
+  }, [mode, todayKey, placed, dailyStarted, sim.solved, dailyCompleted, hintsUsed]);
 
   // Trigger audio cues and persist daily win streaks + community comparison on state transitions.
   useEffect(() => {
@@ -646,13 +650,20 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
             setStats(res.stats);
             setCommunity(res.community);
             backendDailySessionRef.current = res.session;
-            if (res.session) {
+            if (res.session && modeRef.current === 'daily') {
               setElapsedSec(res.session.elapsedSec);
               setHintsUsed(res.session.hintsUsed);
             }
           }
         })();
-      } else if (mode === 'custom' && customPuzzle?.shortId) {
+      } else if (
+        mode === 'custom' &&
+        customPuzzle?.shortId &&
+        !recordedCustomSolvesRef.current.has(customPuzzle.shortId)
+      ) {
+        // Count one solve per level per page load: removing and re-placing a piece re-solves
+        // the board, which shouldn't inflate the creator's solve counter.
+        recordedCustomSolvesRef.current.add(customPuzzle.shortId);
         void apiRecordCustomSolve(customPuzzle.shortId);
       }
     }
@@ -683,7 +694,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
   /** Handles left-clicking an empty interactive square: places, cycles, or erases a piece. */
   const handleCellClick = useCallback(
     (r: number, c: number) => {
-      if (isDailyLocked) return;
+      if (isBoardFrozen) return;
       const key = coordKey(r, c);
       const current = placed[key];
 
@@ -737,14 +748,14 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
       splittersUsed,
       commitPlacement,
       showToast,
-      isDailyLocked,
+      isBoardFrozen,
     ]
   );
 
   /** Right-clicking any placed piece removes it immediately. */
   const handleCellRightClick = useCallback(
     (r: number, c: number) => {
-      if (isDailyLocked) return;
+      if (isBoardFrozen) return;
       const key = coordKey(r, c);
       if (!placed[key]) return;
       const next = { ...placed };
@@ -752,23 +763,23 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
       commitPlacement(next);
       sound.playRemove();
     },
-    [placed, commitPlacement, isDailyLocked]
+    [placed, commitPlacement, isBoardFrozen]
   );
 
   const handleUndo = useCallback(() => {
-    if (isDailyLocked || undoStack.length === 0) return;
+    if (isBoardFrozen || undoStack.length === 0) return;
     const prev = undoStack[undoStack.length - 1];
     setUndoStack((s) => s.slice(0, -1));
     setPlaced(prev);
     sound.playRemove();
-  }, [undoStack, isDailyLocked]);
+  }, [undoStack, isBoardFrozen]);
 
   /**
    * In Daily mode: clears placed pieces while keeping the daily timer running.
    * In Practice / Mega / Custom mode: resets the entire game AND resets the timer to 00:00.
    */
   const handleReset = useCallback(() => {
-    if (isDailyLocked) return;
+    if (isBoardFrozen) return;
     if (mode === 'daily') {
       if (Object.keys(placed).length === 0 && hintedKeys.size === 0) return;
       commitPlacement({});
@@ -788,11 +799,24 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
     prevSolvedRef.current = false;
     prevHazardRef.current = false;
     sound.playRemove();
-  }, [isDailyLocked, mode, placed, hintedKeys.size, elapsedSec, timerRunning, commitPlacement]);
+  }, [isBoardFrozen, mode, placed, hintedKeys.size, elapsedSec, timerRunning, commitPlacement]);
+
+  /** Plays feedback for an applied hint; a removal hint also explains why a piece vanished. */
+  const announceHint = useCallback(
+    (hint: HintSelection) => {
+      if (hint.action === 'remove') {
+        sound.playRemove();
+        showToast('Hint: removed a piece that was blocking the beam.');
+      } else {
+        sound.playPlace();
+      }
+    },
+    [showToast]
+  );
 
   /** Reveals one safe solution piece after the 20-second cooldown, skipping mine-tripping steps. */
   const handleHint = useCallback(() => {
-    if (isDailyLocked || hintPendingRef.current) return;
+    if (isBoardFrozen || hintPendingRef.current) return;
     if (Object.keys(puzzle.solutionNodes).length === 0) {
       showToast('Hints are not saved for this custom puzzle.');
       return;
@@ -827,6 +851,22 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
               backendDailySessionRef.current = session;
               dailyStartedAtRef.current = session.startedAt;
               dailyLastHintAtRef.current = session.lastHintAt ?? null;
+            }
+            if (modeRef.current !== 'daily') {
+              // The player left Daily while the hint was in flight: store it on the saved Daily
+              // board (where switchToDaily reads placements) instead of the board now on screen.
+              const savedBoard = loadDailyBoard(targetKey);
+              if (savedBoard) {
+                saveDailyBoard({
+                  ...savedBoard,
+                  placed: hint.nextPlaced,
+                  hintsUsed: session?.hintsUsed ?? savedBoard.hintsUsed + 1,
+                  lastHintAt: session?.lastHintAt ?? getAuthoritativeNowMs(),
+                });
+              }
+              return;
+            }
+            if (session) {
               setHintsUsed(session.hintsUsed);
               setElapsedSec(session.elapsedSec);
               setHintCooldownSec(session.hintCooldownSec ?? HINT_COOLDOWN_SEC);
@@ -837,11 +877,12 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
             }
             commitPlacement(hint.nextPlaced);
             setHintedKeys((prev) => new Set(prev).add(hint.key));
-            sound.playPlace();
+            announceHint(hint);
             return;
           }
 
           // Offline / static-host fallback when backend API is unavailable
+          if (modeRef.current !== 'daily') return;
           const selection = pickSafeNextHint(puzzle, placed);
           if (!selection) {
             showToast('All answer pieces are already placed!');
@@ -852,7 +893,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
           setHintsUsed((h) => h + 1);
           setHintCooldownSec(HINT_COOLDOWN_SEC);
           setHintedKeys((prev) => new Set(prev).add(selection.key));
-          sound.playPlace();
+          announceHint(selection);
         } finally {
           hintPendingRef.current = false;
         }
@@ -870,8 +911,18 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
     setHintsUsed((h) => h + 1);
     setHintCooldownSec(HINT_COOLDOWN_SEC);
     setHintedKeys((prev) => new Set(prev).add(selection.key));
-    sound.playPlace();
-  }, [mode, puzzle, placed, commitPlacement, showToast, isDailyLocked, hintCooldownSec, getAuthoritativeNowMs]);
+    announceHint(selection);
+  }, [
+    mode,
+    puzzle,
+    placed,
+    commitPlacement,
+    showToast,
+    isBoardFrozen,
+    hintCooldownSec,
+    getAuthoritativeNowMs,
+    announceHint,
+  ]);
 
   /** Unlocks today's Daily board and starts its authoritative clock (syncing start timestamp to backend). */
   const handleStartDaily = () => {
@@ -929,7 +980,6 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
     };
     if (mode === 'practice') practiceSnapshotRef.current = snap;
     else if (mode === 'mega') megaSnapshotRef.current = snap;
-    else if (mode === 'custom') customSnapshotRef.current = snap;
   };
 
   const restoreSnapshot = (snap: ModeBoardSnapshot) => {
@@ -957,9 +1007,11 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
       applyDailyRollover(latestKey);
     }
 
-    const remote = backendDailySessionRef.current;
-    const local = loadDailyBoard(latestKey);
-    const source = remote ?? local;
+    const source = resolveDailyResumeState(
+      backendDailySessionRef.current,
+      loadDailyBoard(latestKey),
+      latestKey
+    );
     const savedSolved = Boolean(source?.completed);
     const savedStarted = Boolean(
       source?.started ||
@@ -1039,7 +1091,6 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
       setCustomPuzzle(custom);
       setMode('custom');
       resetBoardMeta();
-      customSnapshotRef.current = null;
       setCustomTransition({ phase: 'entering', label: custom.label });
       if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
         window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1107,6 +1158,15 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
           setShowHelp(false);
           setShowStats(false);
         }
+        return;
+      }
+      // Leave browser/OS shortcuts (Ctrl+R reload, Cmd+Z, …) and typing in fields alone.
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
         return;
       }
       if (e.key === '1') setActiveTool('slash');
@@ -1308,9 +1368,11 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
               : ''
         }`}
       >
-        {mode === 'editor' ? (
+        {/* Kept mounted (just hidden) outside Create mode so the draft survives a test play. */}
+        <div className="editor-host" hidden={mode !== 'editor'}>
           <LevelEditor onPlayCustom={playCustomLevel} onToast={showToast} />
-        ) : (
+        </div>
+        {mode !== 'editor' && (
           <>
             {mode === 'practice' && (
               <div className="practice-bar">
@@ -1496,6 +1558,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
               activeTool={activeTool}
               hintedKeys={hintedKeys}
               locked={isDailyLocked}
+              readOnly={isDailyFinished}
               onUnlockStart={handleStartDaily}
               onCellClick={handleCellClick}
               onCellRightClick={handleCellRightClick}
@@ -1507,7 +1570,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
                   type="button"
                   className={`tool-btn ${activeTool === 'slash' ? 'active' : ''}`}
                   onClick={() => setActiveTool('slash')}
-                  disabled={isDailyLocked}
+                  disabled={isBoardFrozen}
                 >
                   <span className="tool-symbol">/</span>
                   <span className="tool-name">Mirror</span>
@@ -1518,7 +1581,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
                   type="button"
                   className={`tool-btn ${activeTool === 'backslash' ? 'active' : ''}`}
                   onClick={() => setActiveTool('backslash')}
-                  disabled={isDailyLocked}
+                  disabled={isBoardFrozen}
                 >
                   <span className="tool-symbol">\</span>
                   <span className="tool-name">Mirror</span>
@@ -1531,7 +1594,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
                     activeTool === 'splitter' ? 'active' : ''
                   }`}
                   onClick={() => setActiveTool('splitter')}
-                  disabled={isDailyLocked}
+                  disabled={isBoardFrozen}
                 >
                   <span className="tool-symbol">❖</span>
                   <span className="tool-name">
@@ -1544,7 +1607,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
                   type="button"
                   className={`tool-btn ${activeTool === 'erase' ? 'active' : ''}`}
                   onClick={() => setActiveTool('erase')}
-                  disabled={isDailyLocked}
+                  disabled={isBoardFrozen}
                 >
                   <Eraser size={16} />
                   <span className="tool-name">Erase</span>
@@ -1557,7 +1620,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
                   type="button"
                   className="util-btn"
                   onClick={handleUndo}
-                  disabled={isDailyLocked || undoStack.length === 0}
+                  disabled={isBoardFrozen || undoStack.length === 0}
                   title="Undo (Z)"
                 >
                   <Undo2 size={16} /> Undo
@@ -1567,7 +1630,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
                   className="util-btn"
                   onClick={handleReset}
                   disabled={
-                    isDailyLocked ||
+                    isBoardFrozen ||
                     (mode === 'daily'
                       ? nodesUsed === 0 && hintedKeys.size === 0
                       : nodesUsed === 0 && elapsedSec === 0 && !timerRunning)
@@ -1585,7 +1648,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
                   className="util-btn util-hint"
                   onClick={handleHint}
                   disabled={
-                    isDailyLocked || sim.solved || !hasSolutionHints || hintCooldownSec > 0
+                    isBoardFrozen || sim.solved || !hasSolutionHints || hintCooldownSec > 0
                   }
                   title={
                     !hasSolutionHints
@@ -1596,7 +1659,7 @@ function GameApp({ theme, onToggleTheme: toggleTheme }: GameAppProps) {
                   }
                 >
                   <Lightbulb size={16} />{' '}
-                  {hasSolutionHints && !sim.solved && !isDailyLocked && hintCooldownSec > 0
+                  {hasSolutionHints && !sim.solved && !isBoardFrozen && hintCooldownSec > 0
                     ? `Hint (${hintCooldownSec}s)`
                     : 'Hint'}
                 </button>

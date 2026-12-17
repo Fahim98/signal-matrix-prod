@@ -1,7 +1,7 @@
 import React from 'react';
 import { BarChart2, Clock, Users, Zap } from 'lucide-react';
 import { formatDuration } from '../game/daily';
-import { CommunityComparison } from '../game/types';
+import type { CommunityComparison } from '../game/types';
 
 interface DailyComparisonChartProps {
   community: CommunityComparison | null;
@@ -20,6 +20,8 @@ export const DailyComparisonChart: React.FC<DailyComparisonChartProps> = ({
   if (!community) return null;
 
   const maxTimePct = Math.max(20, ...community.timeBuckets.map((b) => b.pct));
+  // Older servers don't send realPlayers; fall back to the overall count.
+  const realPlayers = community.realPlayers ?? community.totalPlayers;
 
   return (
     <section className={`comparison-card ${compact ? 'comparison-compact' : ''}`}>
@@ -29,9 +31,16 @@ export const DailyComparisonChart: React.FC<DailyComparisonChartProps> = ({
           <span>How You Compare Today</span>
         </div>
         <span className="comparison-count">
-          <Users size={13} /> {community.totalPlayers} solvers
+          <Users size={13} /> {realPlayers} {realPlayers === 1 ? 'solver' : 'solvers'}
         </span>
       </div>
+
+      {community.includesSampleData && (
+        <p className="comparison-sample-note">
+          Few players have solved today&apos;s puzzle yet, so these charts include a sample
+          baseline. It drops out once more real solvers join.
+        </p>
+      )}
 
       {community.userPercentile !== null && community.userResult && (
         <div className="percentile-callout">
