@@ -1,7 +1,8 @@
 import React from 'react';
 import { Flame, Gem, Play, Radio, Shield, Sparkles } from 'lucide-react';
 import { DIR_DELTA } from '../game/raytrace';
-import { Direction, PlacedNodes, Puzzle, SimulationResult, ToolType, coordKey } from '../game/types';
+import { coordKey } from '../game/types';
+import type { Direction, PlacedNodes, Puzzle, SimulationResult, ToolType } from '../game/types';
 
 export type EditorPaintBrush = 'emitter' | 'target' | 'wall' | 'hazard' | 'bonus' | 'erase';
 
@@ -16,6 +17,8 @@ interface MatrixBoardProps {
   editorBrush?: EditorPaintBrush;
   /** When true (Daily mode before pressing Start), board nodes cannot be interacted with. */
   locked?: boolean;
+  /** When true (a completed Daily), the board stays visible and unblurred but can't be edited. */
+  readOnly?: boolean;
   onUnlockStart?: () => void;
   onCellClick: (r: number, c: number) => void;
   onCellRightClick: (r: number, c: number) => void;
@@ -95,6 +98,7 @@ export const MatrixBoard: React.FC<MatrixBoardProps> = ({
   editorMode = false,
   editorBrush = 'wall',
   locked = false,
+  readOnly = false,
   onUnlockStart,
   onCellClick,
   onCellRightClick,
@@ -159,7 +163,8 @@ export const MatrixBoard: React.FC<MatrixBoardProps> = ({
                 const isHitHazard = sim.hitHazards.has(key);
                 const isBeamCell = sim.beamCells.has(key);
                 const isHinted = hintedKeys.has(key);
-                const isInteractive = !locked && (editorMode || cell.type === 'empty');
+                const isInteractive =
+                  !locked && !readOnly && (editorMode || cell.type === 'empty');
 
                 return (
                   <button
@@ -237,7 +242,11 @@ export const MatrixBoard: React.FC<MatrixBoardProps> = ({
                       </div>
                     )}
 
-                    {!editorMode && cell.type === 'empty' && !tool && activeTool !== 'erase' && (
+                    {isInteractive &&
+                      !editorMode &&
+                      cell.type === 'empty' &&
+                      !tool &&
+                      activeTool !== 'erase' && (
                       <div className="hover-preview">
                         <ToolGlyph type={activeTool} preview />
                       </div>

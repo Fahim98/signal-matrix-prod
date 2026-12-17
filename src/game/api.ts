@@ -1,3 +1,4 @@
+import { normalizeCustomPuzzle } from './customLevel';
 import type { HintSelection } from './hints';
 import { decodeCustomLevel } from './shareCode';
 import type {
@@ -11,27 +12,46 @@ import type {
 const PLAYER_ID_KEY = 'signal-matrix-player-id';
 
 /**
+ * Cached for the page's lifetime so the ID stays stable even when localStorage is unavailable
+ * (blocked storage, quota errors). Without it every such browser would share one ID.
+ */
+let cachedPlayerId: string | null = null;
+
+function generatePlayerId(): string {
+  return typeof crypto !== 'undefined' && crypto.randomUUID
+    ? `p-${crypto.randomUUID().slice(0, 12)}`
+    : `p-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/**
  * Retrieves or creates an anonymous persistent Player ID stored in localStorage.
  * Players can also customize this ID in Daily Stats to sync across browsers/devices.
+ * If storage is unavailable the ID lasts for this page session only.
  */
 export function getPlayerId(): string {
+  if (cachedPlayerId) return cachedPlayerId;
   try {
-    const existing = localStorage.getItem(PLAYER_ID_KEY);
-    if (existing && existing.trim()) return existing.trim();
-    const generated =
-      typeof crypto !== 'undefined' && crypto.randomUUID
-        ? `p-${crypto.randomUUID().slice(0, 12)}`
-        : `p-${Math.random().toString(36).slice(2, 12)}`;
-    localStorage.setItem(PLAYER_ID_KEY, generated);
-    return generated;
+    const existing = localStorage.getItem(PLAYER_ID_KEY)?.trim();
+    if (existing && existing !== 'anonymous') {
+      cachedPlayerId = existing;
+      return existing;
+    }
   } catch {
-    return 'anonymous';
+    // Storage blocked: fall through to an in-memory ID.
   }
+  cachedPlayerId = generatePlayerId();
+  try {
+    localStorage.setItem(PLAYER_ID_KEY, cachedPlayerId);
+  } catch {
+    // Keep the in-memory ID.
+  }
+  return cachedPlayerId;
 }
 
 export function setPlayerId(nextId: string): string {
   const cleaned = nextId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
-  if (!cleaned) return getPlayerId();
+  if (!cleaned || cleaned === 'anonymous') return getPlayerId();
+  cachedPlayerId = cleaned;
   try {
     localStorage.setItem(PLAYER_ID_KEY, cleaned);
   } catch {
@@ -73,17 +93,11 @@ export async function fetchServerHealth(): Promise<{
   return requestJson('/api/health');
 }
 
-export async function fetchDailyBootstrap(
-  dateKey: string,
-  _parNodes?: number
-): Promise<DailyBootstrapResponse | null> {
+export async function fetchDailyBootstrap(dateKey: string): Promise<DailyBootstrapResponse | null> {
   return requestJson<DailyBootstrapResponse>(`/api/daily/${encodeURIComponent(dateKey)}`);
 }
 
-export async function apiStartDaily(
-  dateKey: string,
-  _parNodes?: number
-): Promise<{
+export async function apiStartDaily(dateKey: string): Promise<{
   session: DailySessionState | null;
   canonicalDateKey?: string;
   serverNow?: number;
@@ -96,7 +110,7 @@ export async function apiStartDaily(
 
 export async function apiSaveDailyProgress(
   dateKey: string,
-  payload: { placed: PlacedNodes; elapsedSec: number; hintsUsed: number; parNodes: number }
+  payload: { placed: PlacedNodes; elapsedSec: number; hintsUsed: number }
 ): Promise<{ session: DailySessionState | null } | null> {
   return requestJson(`/api/daily/${encodeURIComponent(dateKey)}/progress`, {
     method: 'PUT',
@@ -188,7 +202,11 @@ export async function apiSaveCustomLevel(
 }
 
 export async function apiLoadCustomLevel(shortId: string): Promise<Puzzle | null> {
-  return requestJson<Puzzle>(`/api/levels/${encodeURIComponent(shortId)}`);
+  const raw = await requestJson<Record<string, unknown>>(`/api/levels/${encodeURIComponent(shortId)}`);
+  // Never render a server payload as-is: a malformed level would crash the raytracer.
+  const puzzle = normalizeCustomPuzzle(raw, `db-${shortId}`);
+  if (!puzzle) return null;
+  return { ...puzzle, shortId: typeof raw?.shortId === 'string' ? raw.shortId : shortId };
 }
 
 export async function apiRecordCustomSolve(shortId: string): Promise<void> {

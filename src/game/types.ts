@@ -123,7 +123,12 @@ export interface CommunityBucket {
 
 export interface CommunityComparison {
   dateKey: string;
+  /** Rows the comparison is computed from (real solvers, plus the sample baseline if included). */
   totalPlayers: number;
+  /** Real players who solved this day's puzzle. */
+  realPlayers?: number;
+  /** True while a synthetic baseline cohort is mixed in because few real players have solved yet. */
+  includesSampleData?: boolean;
   avgTimeSec: number;
   medianTimeSec: number;
   avgNodes: number;

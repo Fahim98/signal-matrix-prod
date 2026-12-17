@@ -3,7 +3,6 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createClient } from '@libsql/client/web';
 import {
-  HINT_COOLDOWN_MS,
   MIN_PLAUSIBLE_SOLVE_MS,
   calculatePuzzleScore,
   computeLiveDailyElapsedSec,
@@ -15,10 +14,23 @@ import {
   validateDailyDateKey,
   validateDailyPlacements,
 } from '../src/game/dailyCore.ts';
+import { normalizeCustomPuzzle } from '../src/game/customLevel.ts';
 import { pickSafeNextHint } from '../src/game/hints.ts';
 
 /** Error thrown when client input violates Daily rules, board bounds, or payload validation. */
 export class ValidationError extends Error {}
+
+/** Player ID the router assigns to requests without an `X-Player-Id`; never given a Daily session. */
+export const ANONYMOUS_PLAYER_ID = 'anonymous';
+
+/**
+ * Once a day has this many real (non-seed) solvers, the synthetic baseline cohort is dropped
+ * from comparisons so the chart reflects only real players.
+ */
+export const SEED_PHASE_OUT_REAL_PLAYERS = 30;
+
+/** API request logs older than this are pruned (at most once per UTC day per server instance). */
+export const API_LOG_RETENTION_DAYS = 180;
 
 /**
  * Time buckets (in seconds) used for the Daily Solve Time Distribution graph.
@@ -294,17 +306,25 @@ export async function ensureCommunityBaseline(db, dateKey, nowMs = Date.now()) {
   await db.batch(statements);
 }
 
-/**
- * Pure Star/Bolt Tier scoring (100 max):
- * 60 base + 20 On Par + 20 Bonus Star - 15 per hint (min 10).
- * Hints also cap maximum bolts: 1 hint -> max 2 bolts, 2+ hints -> max 1 bolt.
- */
-export function computeScoreAndBolts(input) {
-  const { score, bolts } = calculatePuzzleScore(input);
-  return { score, bolts };
+/** Stats for a viewer with no player profile (e.g. requests without an `X-Player-Id`). */
+export function emptyPlayerStats() {
+  return {
+    played: 0,
+    won: 0,
+    currentStreak: 0,
+    maxStreak: 0,
+    optimalCount: 0,
+    lastSolvedDate: null,
+    history: {},
+  };
 }
 
-/** Computes a player's aggregated Daily stats and history from `daily_sessions`. */
+/**
+ * Computes a player's aggregated Daily stats and history from `daily_sessions`.
+ * `won` counts solved days. `played` also counts days that were started but left unsolved
+ * once that day is over (before `referenceDateKey`), so an in-progress puzzle today
+ * doesn't count as a loss.
+ */
 export async function getPlayerStats(db, playerId, referenceDateKey = null, nowMs = Date.now()) {
   if (referenceDateKey !== null) {
     const check = validateDailyDateKey(referenceDateKey, nowMs, 'read');
@@ -312,6 +332,17 @@ export async function getPlayerStats(db, playerId, referenceDateKey = null, nowM
       throw new ValidationError(check.error);
     }
   }
+  const unfinishedRow = await db.get(
+    `SELECT COUNT(*) AS cnt
+     FROM daily_sessions
+     WHERE player_id = ? AND completed = 0 AND started_at IS NOT NULL
+       AND (? IS NULL OR date_key < ?)`,
+    playerId,
+    referenceDateKey,
+    referenceDateKey
+  );
+  const abandonedDays = Number(unfinishedRow?.cnt ?? 0);
+
   const rows = await db.all(
     `SELECT date_key, nodes_used, par_nodes, elapsed_sec, bonus_complete, hints_used
      FROM daily_sessions
@@ -332,7 +363,7 @@ export async function getPlayerStats(db, playerId, referenceDateKey = null, nowM
     const parNodes = Number(row.par_nodes ?? 4);
     const hintsUsed = Number(row.hints_used ?? 0);
 
-    const { score, bolts } = computeScoreAndBolts({
+    const { score, bolts } = calculatePuzzleScore({
       nodesUsed,
       parNodes,
       bonusComplete,
@@ -371,7 +402,7 @@ export async function getPlayerStats(db, playerId, referenceDateKey = null, nowM
   }
 
   return {
-    played: rows.length,
+    played: rows.length + abandonedDays,
     won: rows.length,
     currentStreak,
     maxStreak,
@@ -696,21 +727,29 @@ export async function submitDailyWin(db, playerId, dateKey, body, nowMs = Date.n
  */
 export async function getCommunityComparison(db, dateKey, playerId, nowMs = Date.now()) {
   const puzzle = getCanonicalDailyPuzzle(dateKey, nowMs, 'read');
-  await ensureCommunityBaseline(db, dateKey, nowMs);
+  // Only today's board gets a sample baseline: reads of past dates must not write rows.
+  // (Past days already received one when their players submitted.)
+  if (dateKey === getCanonicalDateKey(new Date(nowMs))) {
+    await ensureCommunityBaseline(db, dateKey, nowMs);
+  }
 
-  const rows = await db.all(
-    `SELECT player_id, elapsed_sec, nodes_used, par_nodes, bonus_complete, hints_used
+  const allRows = await db.all(
+    `SELECT player_id, elapsed_sec, nodes_used, par_nodes, bonus_complete, hints_used, is_seed
      FROM daily_submissions
      WHERE date_key = ?`,
     dateKey
   );
+  const realRows = allRows.filter((r) => !Number(r.is_seed));
+  const includesSampleData =
+    realRows.length < SEED_PHASE_OUT_REAL_PLAYERS && allRows.length > realRows.length;
+  const rows = includesSampleData ? allRows : realRows;
 
   const scoredRows = rows.map((r) => {
     const nodesUsed = Number(r.nodes_used);
     const parNodes = Number(r.par_nodes);
     const bonusComplete = Boolean(r.bonus_complete);
     const hintsUsed = Number(r.hints_used ?? 0);
-    const { score, bolts } = computeScoreAndBolts({
+    const { score, bolts } = calculatePuzzleScore({
       nodesUsed,
       parNodes,
       bonusComplete,
@@ -748,7 +787,7 @@ export async function getCommunityComparison(db, dateKey, playerId, nowMs = Date
   const parRatePct = totalPlayers > 0 ? Math.round((parSolvers / totalPlayers) * 100) : 0;
   const bonusRatePct = totalPlayers > 0 ? Math.round((bonusSolvers / totalPlayers) * 100) : 0;
 
-  const userRow = scoredRows.find((r) => r.player_id === playerId) || null;
+  const userRow = playerId ? scoredRows.find((r) => r.player_id === playerId) || null : null;
   const userTime = userRow ? userRow.elapsedSec : null;
   const userNodes = userRow ? userRow.nodesUsed : null;
   const userPar = userRow ? userRow.parNodes : puzzle.parNodes;
@@ -823,7 +862,7 @@ export async function getCommunityComparison(db, dateKey, playerId, nowMs = Date
     },
     {
       id: 'b2',
-      label: '⚡⚡ Strong (80–85 pts)',
+      label: '⚡⚡ Strong (65–85 pts)',
       match: (r) => r.bolts === 2,
       isUser: userRow?.bolts === 2,
     },
@@ -850,6 +889,8 @@ export async function getCommunityComparison(db, dateKey, playerId, nowMs = Date
   return {
     dateKey,
     totalPlayers,
+    realPlayers: realRows.length,
+    includesSampleData,
     avgTimeSec,
     medianTimeSec,
     avgNodes,
@@ -875,22 +916,29 @@ export async function getCommunityComparison(db, dateKey, playerId, nowMs = Date
   };
 }
 
-/** Saves a custom puzzle and returns a short 6-char ID for friend sharing. */
+/**
+ * Validates and normalizes a custom puzzle, then saves it under a short 6-char ID for friend sharing.
+ * Only the normalized form is stored, so extra or forged fields in the request never reach players.
+ */
 export async function saveCustomLevel(db, puzzlePayload) {
+  const puzzle = normalizeCustomPuzzle(puzzlePayload, 'pending');
+  if (!puzzle) {
+    throw new ValidationError('Invalid custom puzzle payload');
+  }
+  const { id: _id, ...storable } = puzzle;
   const shortId = crypto.randomBytes(4).toString('base64url').slice(0, 6);
-  const title = String(puzzlePayload?.label || 'Custom Matrix').slice(0, 32);
   const nowIso = new Date().toISOString();
 
   await db.run(
     `INSERT INTO custom_levels (short_id, title, payload_json, plays, solves, created_at)
      VALUES (?, ?, ?, 0, 0, ?)`,
     shortId,
-    title,
-    JSON.stringify(puzzlePayload),
+    puzzle.label,
+    JSON.stringify(storable),
     nowIso
   );
 
-  return { shortId, title };
+  return { shortId, title: puzzle.label };
 }
 
 /** Retrieves a stored custom puzzle by its short ID and increments its play counter. */
@@ -902,12 +950,19 @@ export async function getCustomLevel(db, shortId) {
 
   if (!row) return null;
 
+  // Re-normalize on read: rows saved before server-side normalization may hold malformed payloads.
+  let puzzle = null;
+  try {
+    puzzle = normalizeCustomPuzzle(JSON.parse(row.payload_json), `db-${row.short_id}`);
+  } catch {
+    puzzle = null;
+  }
+  if (!puzzle) return null;
+
   await db.run('UPDATE custom_levels SET plays = plays + 1 WHERE short_id = ?', shortId);
 
-  const payload = JSON.parse(row.payload_json);
   return {
-    ...payload,
-    id: `db-${row.short_id}`,
+    ...puzzle,
     shortId: row.short_id,
     plays: Number(row.plays) + 1,
     solves: Number(row.solves),
@@ -960,6 +1015,25 @@ export async function recordApiRequestLog(
     safeStatus,
     playerHash
   );
+
+  await pruneApiRequestLogs(db, nowMs);
+}
+
+/** Tracks the last UTC day each open database was pruned, so pruning runs at most daily. */
+const lastLogPruneDateKey = new WeakMap();
+
+/**
+ * Deletes analytics rows older than `API_LOG_RETENTION_DAYS` so `api_request_logs`
+ * (one row per API request) doesn't grow without bound.
+ */
+export async function pruneApiRequestLogs(db, nowMs = Date.now()) {
+  const todayKey = getCanonicalDateKey(new Date(nowMs));
+  if (lastLogPruneDateKey.get(db) === todayKey) return 0;
+  lastLogPruneDateKey.set(db, todayKey);
+
+  const cutoffKey = getCanonicalDateKey(new Date(nowMs - API_LOG_RETENTION_DAYS * 86_400_000));
+  const result = await db.run('DELETE FROM api_request_logs WHERE date_key < ?', cutoffKey);
+  return result.changes;
 }
 
 /**

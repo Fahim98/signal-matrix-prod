@@ -555,7 +555,22 @@ export function generatePuzzle(
     }
   }
 
-  // Hand-crafted deterministic fallback (used only if all 600 RNG attempts miss).
+  return buildFallbackPuzzle(seed, difficulty, meta);
+}
+
+/**
+ * Hand-crafted deterministic fallback, used only if every seeded attempt above misses.
+ * Exported so tests can check its solution directly, since normal generation never reaches it.
+ *
+ * Solution path: the emitter fires S, `\` at (2,1) turns it E into the splitter at (2,2), which
+ * sends one ray S into the (4,2) goal and one N into `/` at (0,2), which turns it E through
+ * the (0,3) bonus into the (0,4) goal.
+ */
+export function buildFallbackPuzzle(
+  seed: string,
+  difficulty: Difficulty,
+  meta: { label: string; dateKey?: string; puzzleNumber?: number }
+): Puzzle {
   const fallbackSize = DIFFICULTY_CONFIG[difficulty].size;
   const grid: FixedCell[][] = Array.from({ length: fallbackSize }, () =>
     Array.from({ length: fallbackSize }, () => ({ type: 'empty' }))
@@ -587,7 +602,7 @@ export function generatePuzzle(
     solutionNodes: {
       '2,1': 'backslash',
       '2,2': 'splitter',
-      '0,2': 'backslash',
+      '0,2': 'slash',
     },
   };
 }

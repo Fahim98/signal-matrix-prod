@@ -6,7 +6,14 @@ import {
 } from './dailyCore.ts';
 import { generatePuzzle } from './generator.ts';
 import { buildCustomShareUrl, buildShortCustomShareUrl } from './shareCode.ts';
-import type { DailyStats, Difficulty, PlacedNodes, Puzzle, SimulationResult } from './types.ts';
+import type {
+  DailySessionState,
+  DailyStats,
+  Difficulty,
+  PlacedNodes,
+  Puzzle,
+  SimulationResult,
+} from './types.ts';
 
 export {
   DAILY_EPOCH_DATE_KEY,
@@ -130,6 +137,43 @@ export function loadDailyBoard(dateKey: string): SavedDailyBoard | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Chooses the Daily board to restore when the player returns to Daily mode.
+ *
+ * The cached server session is only refreshed on start, hint, and submit, while localStorage is
+ * rewritten after every move. So timing, hint, and completion fields come from the server, but
+ * placements come from localStorage unless the server has already recorded the solve.
+ * Preferring the server copy outright would revert (and then autosave over) newer moves.
+ */
+export function resolveDailyResumeState(
+  remote: DailySessionState | null,
+  local: SavedDailyBoard | null,
+  dateKey: string
+): SavedDailyBoard | null {
+  const server = remote?.dateKey === dateKey ? remote : null;
+  const saved = local?.dateKey === dateKey ? local : null;
+  if (!server) return saved;
+
+  const fromServer: SavedDailyBoard = {
+    dateKey,
+    placed: server.placed ?? {},
+    elapsedSec: server.elapsedSec,
+    hintsUsed: server.hintsUsed,
+    completed: server.completed,
+    started: server.started,
+    startedAt: server.startedAt,
+    lastHintAt: server.lastHintAt ?? null,
+  };
+  if (!saved || server.completed) return fromServer;
+
+  return {
+    ...fromServer,
+    placed: saved.placed ?? {},
+    hintsUsed: Math.max(server.hintsUsed, saved.hintsUsed ?? 0),
+    started: Boolean(server.started || saved.started),
+  };
 }
 
 /** Persists today's Daily Matrix placements so refreshing the browser keeps progress. */

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { looksLikeSharedPuzzleUrl, resolveSharedPuzzleInput } from './api';
+import {
+  getPlayerId,
+  looksLikeSharedPuzzleUrl,
+  resolveSharedPuzzleInput,
+  setPlayerId,
+} from './api';
 import {
   buildShareText,
   calculatePuzzleScore,
@@ -13,14 +18,17 @@ import {
   getPreviousDateKey,
   getPuzzleNumber,
   isValidDateKey,
+  resolveDailyResumeState,
   validateDailyDateKey,
   validateDailyPlacements,
 } from './daily';
+import { normalizeCustomPuzzle } from './customLevel';
 import { attachDailyRolloverWatcher } from './dailyRollover';
+import { buildFallbackPuzzle } from './generator';
 import { pickSafeNextHint } from './hints';
 import { simulateCircuit } from './raytrace';
 import { decodeCustomLevel, encodeCustomLevel } from './shareCode';
-import { FixedCell, PlacedNodes, Puzzle } from './types';
+import type { DailySessionState, FixedCell, PlacedNodes, Puzzle } from './types';
 
 function makeBlankPuzzle(size = 5): Puzzle {
   const grid: FixedCell[][] = Array.from({ length: size }, () =>
@@ -536,5 +544,151 @@ describe('varied daily difficulty, score sharing, and friend link parsing', () =
     expect(resolved).not.toBeNull();
     expect(resolved!.label).toBe('Friend Spiral');
     expect(resolved!.grid).toEqual(sample.grid);
+  });
+});
+
+describe('regression fixes', () => {
+  it('ships a hand-crafted fallback puzzle whose own solution solves it with the bonus', () => {
+    for (const difficulty of ['warmup', 'daily', 'expert', 'mega'] as const) {
+      const p = buildFallbackPuzzle('seed', difficulty, { label: 'Fallback' });
+      const sol = simulateCircuit(p, p.solutionNodes);
+      expect(sol.solved).toBe(true);
+      expect(sol.bonusComplete).toBe(true);
+      expect(Object.keys(p.solutionNodes)).toHaveLength(p.parNodes);
+      expect(simulateCircuit(p, {}).litTargets.size).toBe(0);
+    }
+  });
+
+  it('hints remove an extra piece that blocks a board whose solution pieces are all placed', () => {
+    const p = makeBlankPuzzle(5);
+    p.emitter = { r: 0, c: 0, dir: 'E' };
+    p.grid[0][0] = { type: 'emitter', dir: 'E' };
+    p.grid[2][3] = { type: 'target' };
+    p.targets = [{ r: 2, c: 3 }];
+    p.parNodes = 1;
+    p.maxNodes = 3;
+    p.solutionNodes = { '0,3': 'backslash' };
+
+    // (0,2) diverts the beam before it reaches the solution mirror; (4,4) is harmless.
+    const placed: PlacedNodes = { '0,2': 'backslash', '0,3': 'backslash', '4,4': 'slash' };
+    expect(simulateCircuit(p, placed).solved).toBe(false);
+
+    const hint = pickSafeNextHint(p, placed);
+    expect(hint).not.toBeNull();
+    expect(hint!.action).toBe('remove');
+    expect(hint!.key).toBe('0,2');
+    expect(simulateCircuit(p, hint!.nextPlaced).solved).toBe(true);
+
+    expect(pickSafeNextHint(p, hint!.nextPlaced)).toBeNull();
+    expect(pickSafeNextHint(p, {})!.action).toBe('place');
+  });
+
+  it('normalizes untrusted custom levels from the grid and rejects unplayable ones', () => {
+    const grid: FixedCell[][] = Array.from({ length: 5 }, () =>
+      Array.from({ length: 5 }, () => ({ type: 'empty' as const }))
+    );
+    grid[0][1] = { type: 'emitter', dir: 'S' };
+    grid[3][3] = { type: 'target' };
+    grid[2][2] = { type: 'bonus' };
+
+    // Missing bonuses/solutionNodes, forged emitter and targets, junk limits and extra fields.
+    const level = normalizeCustomPuzzle(
+      {
+        size: 5,
+        grid,
+        emitter: { r: 'x', c: 99 },
+        targets: ['junk'],
+        maxNodes: 'lots',
+        parNodes: 99,
+        label: '  Hacked  ',
+        isAdmin: true,
+      },
+      'db-abc'
+    );
+    expect(level).not.toBeNull();
+    expect(level!.emitter).toEqual({ r: 0, c: 1, dir: 'S' });
+    expect(level!.targets).toEqual([{ r: 3, c: 3 }]);
+    expect(level!.bonuses).toEqual([{ r: 2, c: 2 }]);
+    expect(level!.solutionNodes).toEqual({});
+    expect(level!.maxNodes).toBe(6);
+    expect(level!.parNodes).toBe(6);
+    expect(level!.label).toBe('Hacked');
+    expect(level).not.toHaveProperty('isAdmin');
+    expect(() => simulateCircuit(level!, {})).not.toThrow();
+
+    const twoEmitters = grid.map((row) => row.map((cell) => ({ ...cell })));
+    twoEmitters[4][4] = { type: 'emitter', dir: 'N' };
+    const noTarget = grid.map((row) => row.map((cell) => (cell.type === 'target' ? { type: 'empty' as const } : { ...cell })));
+    const badCell = grid.map((row) => row.map((cell) => ({ ...cell })));
+    badCell[1][1] = { type: 'lava' } as unknown as FixedCell;
+
+    expect(normalizeCustomPuzzle({ size: 5, grid: twoEmitters }, 'x')).toBeNull();
+    expect(normalizeCustomPuzzle({ size: 5, grid: noTarget }, 'x')).toBeNull();
+    expect(normalizeCustomPuzzle({ size: 5, grid: badCell }, 'x')).toBeNull();
+    expect(normalizeCustomPuzzle({ size: 5.5, grid }, 'x')).toBeNull();
+    expect(normalizeCustomPuzzle({ size: 6, grid }, 'x')).toBeNull();
+    expect(normalizeCustomPuzzle(null, 'x')).toBeNull();
+    expect(normalizeCustomPuzzle([grid], 'x')).toBeNull();
+  });
+
+  it('restores newer local Daily placements over a stale cached server session', () => {
+    const dateKey = '2026-12-17';
+    const staleServer: DailySessionState = {
+      dateKey,
+      started: true,
+      startedAt: 1000,
+      lastHintAt: null,
+      placed: {},
+      hintsUsed: 1,
+      completed: false,
+      elapsedSec: 5,
+      nodesUsed: null,
+      bonusComplete: false,
+    };
+    const local = {
+      dateKey,
+      placed: { '1,1': 'slash', '2,2': 'backslash', '3,3': 'splitter' } as PlacedNodes,
+      elapsedSec: 40,
+      hintsUsed: 0,
+      completed: false,
+      started: true,
+      startedAt: 1000,
+      lastHintAt: null,
+    };
+
+    const resumed = resolveDailyResumeState(staleServer, local, dateKey)!;
+    expect(resumed.placed).toEqual(local.placed);
+    expect(resumed.hintsUsed).toBe(1);
+    expect(resumed.startedAt).toBe(1000);
+    expect(resumed.completed).toBe(false);
+
+    const solvedPlaced: PlacedNodes = { '0,0': 'slash' };
+    const completedServer = { ...staleServer, completed: true, placed: solvedPlaced };
+    expect(resolveDailyResumeState(completedServer, local, dateKey)!.placed).toEqual(solvedPlaced);
+    expect(resolveDailyResumeState(completedServer, local, dateKey)!.completed).toBe(true);
+
+    expect(resolveDailyResumeState(null, local, dateKey)).toEqual(local);
+    expect(resolveDailyResumeState({ ...staleServer, dateKey: '2026-12-16' }, local, dateKey)).toEqual(local);
+    expect(resolveDailyResumeState(staleServer, null, dateKey)!.placed).toEqual({});
+  });
+
+  it('gives different shared levels different IDs and the same level a stable one', () => {
+    const tokenA = encodeCustomLevel({ ...getPracticePuzzle('warmup', 1), label: 'Alpha' });
+    const tokenB = encodeCustomLevel({ ...getPracticePuzzle('expert', 7), label: 'Beta' });
+    const a = decodeCustomLevel(tokenA)!;
+    const b = decodeCustomLevel(tokenB)!;
+    expect(a.id).not.toBe(b.id);
+    expect(decodeCustomLevel(tokenA)!.id).toBe(a.id);
+  });
+
+  it('keeps one stable, non-shared player ID when localStorage is unavailable', () => {
+    // Vitest runs in Node here, where localStorage doesn't exist, like a storage-blocked browser.
+    const first = getPlayerId();
+    expect(first).not.toBe('anonymous');
+    expect(first).toMatch(/^p-/);
+    expect(getPlayerId()).toBe(first);
+    expect(setPlayerId('anonymous')).toBe(first);
+    expect(setPlayerId('my-sync-id')).toBe('my-sync-id');
+    expect(getPlayerId()).toBe('my-sync-id');
   });
 });
